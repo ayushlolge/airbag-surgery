@@ -3,6 +3,7 @@ import { api } from './api';
 import { ChaosPanel } from './components/ChaosPanel';
 import { CheckoutPanel } from './components/CheckoutPanel';
 import { ControlPlanePanel } from './components/ControlPlanePanel';
+import { OpsPanel } from './components/OpsPanel';
 import { SurgeryView } from './components/SurgeryView';
 import type { ControlPlaneSnapshot, VendorMode } from './types';
 
@@ -25,7 +26,7 @@ function actBadge(act: ControlPlaneSnapshot['act']): { label: string; cls: strin
 
 export function App() {
   const [snapshot, setSnapshot] = useState<ControlPlaneSnapshot | null>(null);
-  const [tab, setTab] = useState<'console' | 'surgery'>('console');
+  const [tab, setTab] = useState<'console' | 'surgery' | 'ops'>('console');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -117,6 +118,15 @@ export function App() {
           >
             Two-Phase Surgery ({snapshot.pullRequests.length})
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'ops'}
+            className={`tab-btn ${tab === 'ops' ? 'active' : ''}`}
+            onClick={() => setTab('ops')}
+          >
+            Ops &amp; Audit ({snapshot.stagedRules?.length ?? 0})
+          </button>
         </nav>
       </header>
 
@@ -151,7 +161,7 @@ export function App() {
             onReset={() => void runAction(() => api.resetDemo())}
           />
         </main>
-      ) : (
+      ) : tab === 'surgery' ? (
         <main>
           <SurgeryView
             snapshot={snapshot}
@@ -159,6 +169,14 @@ export function App() {
             onRunPr1={() => void runAction(() => api.runPr1())}
             onRunDrain={() => void runAction(() => api.runDrain({ v1Count: 0, v2Count: 240, drainDays: 14 }))}
             onMergePr2={(prId) => void runAction(() => api.mergePr2(prId))}
+          />
+        </main>
+      ) : (
+        <main>
+          <OpsPanel
+            snapshot={snapshot}
+            busy={busy}
+            onPromoteRule={(endpoint) => void runAction(() => api.promoteShadowRule(endpoint))}
           />
         </main>
       )}

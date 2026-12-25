@@ -85,7 +85,7 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
 }
 
 export class AirbagProxy {
-  private readonly policy: AirbagPolicy;
+  private policy: AirbagPolicy;
   private readonly upstreamBaseUrl: string;
   private readonly detector: DriftDetector;
   private readonly tokenizer: PiiTokenizer;
@@ -942,6 +942,11 @@ export class AirbagProxy {
   setMode(mode: 'enforce' | 'shadow'): void {
     this.mode = mode;
     this.emit('INFO', 'policy', `Proxy mode set to ${mode.toUpperCase()}`);
+  }
+
+  setPolicy(nextPolicy: AirbagPolicy): void {
+    this.policy = nextPolicy;
+    this.emit('INFO', 'policy', `Active policy reloaded (version=${nextPolicy.version}, default=${nextPolicy.default_action})`);
   }
 
   hydrateState(input: {

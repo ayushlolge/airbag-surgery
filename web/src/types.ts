@@ -107,6 +107,7 @@ export interface ControlPlaneSnapshot {
   baselineCohort: { cohortId: string; sampleCount: number; leaves: Record<string, { type: string; format: string; sampleValue: unknown }> } | null;
   cohorts: unknown[];
   activeRules: CompiledShimRule[];
+  stagedRules: CompiledShimRule[];
   retiredRules: Array<{ rule: CompiledShimRule; retiredAt: string; rollbackUntil: string }>;
   issues: EscalationIssue[];
   deadLetters: Array<{ id: string; reason: string; timestamp: string; noRetryHeaderSent: true }>;

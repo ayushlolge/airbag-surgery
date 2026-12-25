@@ -7,13 +7,16 @@ import fastifyStatic from '@fastify/static';
 import { z } from 'zod';
 import { DriftDetector } from '../drift/detector.js';
 import { EscalationBot, type EscalationIssue } from '../escalation/bot.js';
+import { parseGitHubWebhookEvent, verifyGitHubWebhookSignature } from '../github/webhook-receiver.js';
 import { createLogger, formatOverheadHistogramPrometheus, getOrCreateRequestId } from '../observability/logger.js';
+import { AuditLog } from '../persistence/audit-log.js';
 import { StatePersistenceStore } from '../persistence/store.js';
-import { loadPolicy } from '../policy/loader.js';
+import { loadPolicy, parsePolicyYaml } from '../policy/loader.js';
 import { PiiTokenizer } from '../policy/tokenizer.js';
 import type { AirbagPolicy } from '../policy/types.js';
 import { AirbagProxy } from '../proxy/proxy.js';
 import type { DeadLetterRecord, ProxyEvent, TrafficStats } from '../proxy/types.js';
+import { SlidingWindowRateLimiter } from '../security/rate-limiter.js';
 import type { CompiledShimRule } from '../shim/dsl.js';
 import { SurgeryEngine, type PullRequestRecord } from '../surgery/engine.js';
 import { createVendorServer, type VendorMode, type VendorServerHandle } from '../vendor/server.js';
@@ -107,6 +110,7 @@ export interface ControlPlaneSnapshot {
   baselineCohort: unknown;
   cohorts: unknown[];
   activeRules: CompiledShimRule[];
+  stagedRules: CompiledShimRule[];
   retiredRules: Array<{ rule: CompiledShimRule; retiredAt: string; rollbackUntil: string }>;
   issues: EscalationIssue[];
   deadLetters: DeadLetterRecord[];
@@ -132,6 +136,7 @@ export interface ControlPlaneHandle {
   detector: DriftDetector;
   escalationBot: EscalationBot;
   surgery: SurgeryEngine;
+  auditLog: AuditLog;
   url: string;
   close(): Promise<void>;
 }
@@ -140,11 +145,20 @@ export async function createControlPlaneServer(options?: {
   vendorPort?: number;
   staticDistDir?: string;
   persistencePath?: string;
+  auditLogPath?: string;
   adminToken?: string;
+  githubWebhookSecret?: string;
+  adminRateLimitMax?: number;
 }): Promise<ControlPlaneHandle> {
   loadDotEnvIfPresent(resolve(ROOT_DIR, '.env'));
   const store = options?.persistencePath ? new StatePersistenceStore(options.persistencePath) : null;
+  const auditLog = new AuditLog(options?.auditLogPath);
+  const adminLimiter = new SlidingWindowRateLimiter({
+    maxRequests: options?.adminRateLimitMax ?? 120,
+    windowMs: 60_000,
+  });
   const adminToken = options?.adminToken ?? process.env.AIRBAG_ADMIN_TOKEN ?? undefined;
+  const githubWebhookSecret = options?.githubWebhookSecret ?? process.env.GITHUB_WEBHOOK_SECRET ?? undefined;
 
   const vendor = createVendorServer();
   await vendor.app.listen({ port: options?.vendorPort ?? 0, host: '127.0.0.1' });
@@ -153,8 +167,10 @@ export async function createControlPlaneServer(options?: {
     vendor.url = `http://127.0.0.1:${vAddr.port}`;
   }
 
-  const basePolicy: AirbagPolicy = loadPolicy(resolve(ROOT_DIR, 'airbag.policy.yaml'));
-  const policy: AirbagPolicy = {
+  const policyPath = resolve(ROOT_DIR, 'airbag.policy.yaml');
+  let activePolicyYaml = readFileSync(policyPath, 'utf8');
+  const basePolicy: AirbagPolicy = loadPolicy(policyPath);
+  let policy: AirbagPolicy = {
     ...basePolicy,
     upstream_allowlist: [...new Set([...basePolicy.upstream_allowlist, vendor.url])],
   };
@@ -366,6 +382,7 @@ export async function createControlPlaneServer(options?: {
       baselineCohort: detector.getBaselineCohort(ENDPOINT_KEY),
       cohorts: detector.getCohorts(ENDPOINT_KEY),
       activeRules,
+      stagedRules: proxy.getStagedShadowRules(),
       retiredRules,
       issues,
       deadLetters: proxy.getDeadLetters(),
@@ -411,21 +428,33 @@ export async function createControlPlaneServer(options?: {
     cleanupSseClients();
   });
 
-  // Optional constant-time Bearer token auth for admin mutating routes when AIRBAG_ADMIN_TOKEN is configured.
+  // Optional constant-time Bearer token auth + bounded sliding-window rate limiter for admin routes.
   const requireAdmin = (
-    req: { headers: Record<string, string | string[] | undefined> },
-    reply: { code: (s: number) => { send: (b: unknown) => unknown } }
+    req: { ip?: string; headers: Record<string, string | string[] | undefined> },
+    reply: { code: (s: number) => { header: (k: string, v: string) => { send: (b: unknown) => unknown }; send: (b: unknown) => unknown } }
   ): boolean => {
+    const clientKey = req.ip ?? 'local';
+    const rl = adminLimiter.check(clientKey);
+    if (!rl.allowed) {
+      auditLog.record({ actor: clientKey, action: 'admin_rate_limit', target: 'api', outcome: 'denied' });
+      reply
+        .code(429)
+        .header('Retry-After', String(rl.retryAfterSec))
+        .send({ error: { code: 'RATE_LIMITED', message: `Too many admin requests; retry in ${rl.retryAfterSec}s` } });
+      return false;
+    }
     if (!adminToken) return true;
     const rawAuth = req.headers.authorization;
     const header = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
     if (!header || !header.startsWith('Bearer ')) {
+      auditLog.record({ actor: clientKey, action: 'admin_auth', target: 'api', outcome: 'denied', details: { reason: 'missing_bearer' } });
       reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Valid Bearer admin token required' } });
       return false;
     }
     const provided = Buffer.from(header.slice('Bearer '.length).trim(), 'utf8');
     const expected = Buffer.from(adminToken, 'utf8');
     if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+      auditLog.record({ actor: clientKey, action: 'admin_auth', target: 'api', outcome: 'denied', details: { reason: 'invalid_token' } });
       reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Invalid Bearer admin token' } });
       return false;
     }
@@ -506,9 +535,131 @@ export async function createControlPlaneServer(options?: {
         error: { code: 'NO_STAGED_RULE', message: `No staged shadow rule for ${parsed.data.endpoint}` },
       });
     }
+    auditLog.record({
+      actor: req.ip ?? 'admin',
+      action: 'shadow_rule_promoted',
+      target: parsed.data.endpoint,
+      outcome: 'allowed',
+      details: { ruleId: promoted.rule_id },
+    });
     persistNow();
     broadcastState();
     return { promoted: true, rule: promoted };
+  });
+
+  // Live Policy Editor API (validates strictly via Zod; rejects invalid YAML with 422 without disrupting live policy)
+  app.get('/api/policy', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
+    return { yaml: activePolicyYaml, summary: buildSnapshot().policySummary };
+  });
+
+  app.put('/api/policy', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
+    const parsed = z.object({ yaml: z.string().min(1).max(65_536) }).safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'yaml string required (max 64KB)' } });
+    }
+    try {
+      const nextBase = parsePolicyYaml(parsed.data.yaml);
+      policy = {
+        ...nextBase,
+        upstream_allowlist: [...new Set([...nextBase.upstream_allowlist, vendor.url])],
+      };
+      activePolicyYaml = parsed.data.yaml;
+      proxy.setPolicy(policy);
+      auditLog.record({
+        actor: req.ip ?? 'admin',
+        action: 'policy_updated',
+        target: 'airbag.policy.yaml',
+        outcome: 'allowed',
+        details: { version: policy.version, endpoints: Object.keys(policy.endpoints) },
+      });
+      broadcastState();
+      return { updated: true, summary: buildSnapshot().policySummary };
+    } catch (err) {
+      auditLog.record({
+        actor: req.ip ?? 'admin',
+        action: 'policy_updated',
+        target: 'airbag.policy.yaml',
+        outcome: 'denied',
+        details: { reason: err instanceof Error ? err.message : String(err) },
+      });
+      return reply.code(422).send({
+        error: {
+          code: 'INVALID_POLICY',
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
+    }
+  });
+
+  // Tamper-evident audit log endpoint with live SHA-256 chain integrity verification
+  app.get('/api/audit', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
+    const q = (req.query ?? {}) as { limit?: string };
+    const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    return {
+      integrity: auditLog.verifyChain(),
+      entries: auditLog.listRecent(limit),
+    };
+  });
+
+  // Scoped raw-body GitHub App webhook receiver (verifies HMAC-SHA256 BEFORE JSON parsing!)
+  await app.register(async (scoped) => {
+    scoped.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => {
+      done(null, body);
+    });
+    scoped.post('/webhooks/github', async (req, reply) => {
+      if (!githubWebhookSecret) {
+        return reply.code(503).send({
+          error: { code: 'WEBHOOK_NOT_CONFIGURED', message: 'GITHUB_WEBHOOK_SECRET not configured' },
+        });
+      }
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ''), 'utf8');
+      const sigHeader = req.headers['x-hub-signature-256'];
+      const sig = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+      if (!verifyGitHubWebhookSignature({ rawBody: rawBuf, signatureHeader: sig, secret: githubWebhookSecret })) {
+        auditLog.record({
+          actor: req.ip ?? 'github',
+          action: 'github_webhook',
+          target: '/webhooks/github',
+          outcome: 'denied',
+          details: { reason: 'invalid_signature' },
+        });
+        return reply.code(401).send({ error: { code: 'INVALID_SIGNATURE', message: 'HMAC-SHA256 verification failed' } });
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(rawBuf.toString('utf8'));
+      } catch {
+        return reply.code(400).send({ error: { code: 'INVALID_JSON', message: 'Malformed JSON body' } });
+      }
+      const evtHeader = req.headers['x-github-event'];
+      const evtName = Array.isArray(evtHeader) ? evtHeader[0] : evtHeader;
+      const parsedEvt = parseGitHubWebhookEvent(evtName, payload);
+      if (parsedEvt.kind === 'ping') return { ok: true, event: 'ping' };
+      if (parsedEvt.kind === 'ignored') return { ok: true, ignored: true, reason: parsedEvt.reason };
+
+      // Human merged PR #2 on GitHub -> confirm merge and retire matching shim!
+      const match = surgery
+        .listPullRequests()
+        .find((p) => p.phase === 'pr2_delete_shim' && p.status === 'open' && p.branch === parsedEvt.headBranch);
+      if (!match) {
+        return { ok: true, matched: false, branch: parsedEvt.headBranch };
+      }
+      surgery.markPrMerged(match.prId);
+      const retired = proxy.retireRule(ENDPOINT_KEY);
+      auditLog.record({
+        actor: parsedEvt.mergedBy,
+        action: 'pr2_merged_via_webhook',
+        target: match.prId,
+        outcome: 'allowed',
+        details: { branch: parsedEvt.headBranch, prNumber: parsedEvt.prNumber, retiredRuleId: retired?.rule_id ?? null },
+      });
+      persistNow();
+      broadcastState();
+      return { ok: true, matched: true, retiredRuleId: retired?.rule_id ?? null };
+    });
   });
 
   app.get('/api/state', async () => buildSnapshot());
@@ -805,6 +956,13 @@ export async function createControlPlaneServer(options?: {
     }
     const merged = surgery.markPrMerged(parsed.data.prId);
     const retired = proxy.retireRule(ENDPOINT_KEY);
+    auditLog.record({
+      actor: req.ip ?? 'admin',
+      action: 'pr2_merged',
+      target: parsed.data.prId,
+      outcome: 'allowed',
+      details: { retiredRuleId: retired?.rule_id ?? null },
+    });
     persistNow();
     broadcastState();
     return {
@@ -879,6 +1037,7 @@ export async function createControlPlaneServer(options?: {
     detector,
     escalationBot,
     surgery,
+    auditLog,
     url: 'http://127.0.0.1:3100',
     close: async () => {
       if (closed) return;

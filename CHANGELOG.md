@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased — Stage 2 Generic AST Surgery & Stage 1 Pilot Readiness
+## Unreleased — Stage 3 Enterprise Ops, Stage 2 Generic AST Surgery & Stage 1 Pilot Readiness
+- Added append-only SHA-256 hash-chained `AuditLog` (`src/persistence/audit-log.ts`) with live `verifyChain()` exposed at `GET /api/audit`.
+- Added bounded `SlidingWindowRateLimiter` (`src/security/rate-limiter.ts`) protecting admin and policy mutation routes with `Retry-After`.
+- Added raw-body HMAC-SHA256 GitHub App webhook receiver (`src/github/webhook-receiver.ts`, `POST /webhooks/github`) retiring PR #2 shims only after verified human merge.
+- Added live validated Policy Editor API (`GET/PUT /api/policy`) and dark-mode **Ops & Audit** UI tab (`web/src/components/OpsPanel.tsx`) with staged shadow rule promotion, policy YAML editor, and audit chain badge.
 - Added native TypeScript Compiler API AST migration planner (`src/surgery/ast-migrator.ts`, zero new deps) supporting property signatures, typed property accesses, destructured bindings, object literal contextual assignments, and route literal updates while flagging `any`/`unknown` boundaries for human review.
 - Integrated `migrationStrategy: 'auto' | 'ast' | 'demo'` into `SurgeryEngine`, bundled `typescript/bin/tsc` fallback in `runTscCheck`, and dynamic assertion counting in PR #2 (`tests/e2e/stage2-generic-surgery.test.ts`).
 - Added structured JSON logger (`src/observability/logger.ts`) with `x-request-id` correlation IDs, entry-point attribution, and secret redaction.
