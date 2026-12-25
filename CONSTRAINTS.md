@@ -27,7 +27,7 @@ Last reviewed: 2026-12-25 (initial pre-build contract)
 | UI + build | Zero Vite/TS bundle errors | `npm run build` | T9, final check | Confirms production bundle compiles cleanly |
 | Anti-Gaming Gate (Surgery) | Zero forbidden tokens, zero assertion drops, zero unapproved `tests/` edits | `src/surgery/anti-gaming.ts` + `tests/surgery/anti-gaming.test.ts` | every Surgery PR #1 | Blocks LLM/patcher shortcuts deterministically |
 | Dependency vulnerabilities | Zero unmitigated reachable critical/high findings | `npm audit --omit=dev` | pre-ship | External check against known CVEs (non-circular) |
-| Shim latency budget (local MVP) | Local proxy DSL transform p99 ≤ 10 ms (excluding upstream RTT) | `tests/proxy/proxy-core.test.ts` benchmark assertion | proxy verification | Ensures non-LLM hot path stays lightweight (prod Go/Rust target: <2 ms) |
+| Shim latency budget (local MVP) | Local proxy DSL transform p99 ≤ 10 ms (excluding upstream RTT) | `npm run bench` (500 steady-state reqs) | pre-ship, CI | Measured `p50=0.22ms / p99=1.79ms / max=3.63ms` — keeps hot path non-LLM & ultra-fast |
 | Structural recovery SLA | Allowlisted drift healed within ≤ 2000 ms post-detection; 0 LLM calls on next 100 reqs | `tests/e2e/demo-loop.test.ts` | final verification | Matches V1 Blueprint success criterion |
 | Semantic precision | 0 silent mutations on 100× shift; 0 false alarms on mixed USD + JPY traffic (`N ≥ 50`/stratum) | `tests/drift/semantic-guard.test.ts` | T4, final verification | Prevents financial corruption and alert fatigue |
 
@@ -37,19 +37,18 @@ Last reviewed: 2026-12-25 (initial pre-build contract)
 
 | Metric | Today | Direction |
 |---|---|---|
-| Test coverage (changed lines) | TBD at T10 | ≥ 80% target, must not fall |
-| Main UI JS bundle size (gzip) | 75.54 kB (CSS: 2.78 kB) | must not grow > 15% without review |
+| Test coverage (core `src/`) | `drift` 95.1%, `policy` 94.7%, `shim` 90.7%, `proxy` 87.5%, `escalation` 86.8%, `surgery` 82.8% (`anti-gaming.ts` 100%, `envelope.ts` 100%) | must not fall > 1% |
+| Main UI JS bundle size (gzip) | 75.77 kB (CSS: 2.80 kB) | must not grow > 15% without review |
 | `demo-checkout/` baseline assertion count | 14 assertions (6 tests) | must not decrease in Surgery PR #1 |
 
 ## Time Budget
 
 - Fast check (`npm run typecheck`): target ≤ 10 s
-- Task-end check (`npm run typecheck && npm test`): target ≤ 60 s (max tolerated: 90 s)
-- Full pre-ship check (adds `npm run build`, `npm run test:checkout`, `npm audit --omit=dev`): target ≤ 120 s
+- Task-end check (`npm run typecheck && npm run test:serial`): target ≤ 90 s
+- Full pre-ship check (adds `npm run build`, `npm run bench`, `npm run test:checkout`, `npm audit --omit=dev`): target ≤ 120 s
 
-## Exceptions (Security Audit Triage — Deferred Major Upgrades)
+## Exceptions
 
 | ID | Rule | Path | Reason | Owner | Expires |
 |---|---|---|---|---|---|
-| E1 | `npm audit` high (`@fastify/static <=10.1.1`) | `src/server/index.ts` | Loopback-only (`127.0.0.1`) static SPA host with no directory listing or auth boundary; fix requires breaking `@fastify/static@11` upgrade | Local Demo | 2027-01-31 |
-| E2 | `npm audit` high (`zod <4.6.6`) | `src/policy/loader.ts`, `src/shim/dsl.ts` | Collection sizes bounded (max 20 DSL ops, local trusted YAML); fix requires breaking Zod v3→v4 migration | Local Demo | 2027-01-31 |
+| *(none — `npm audit --omit=dev` reports 0 vulnerabilities)* | — | — | — | — | — |

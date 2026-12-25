@@ -80,6 +80,7 @@ export interface ProofChecklist {
 export interface ControlPlaneSnapshot {
   act: 'ACT_0_BASELINE' | 'ACT_1_SHIM_ACTIVE' | 'ACT_2_SEMANTIC_BLOCKED' | 'ACT_3_PR1_OPEN' | 'ACT_3_PR2_OPEN' | 'ACT_3_SHIM_RETIRED';
   vendorMode: VendorMode;
+  proxyMode: 'enforce' | 'shadow';
   githubConnected: boolean;
   openaiConnected: boolean;
   policySummary: {
@@ -292,6 +293,7 @@ export async function createControlPlaneServer(options?: {
     return {
       act,
       vendorMode: vendor.getMode(),
+      proxyMode: proxy.getMode(),
       githubConnected: Boolean(githubCfg),
       openaiConnected: Boolean(openaiCfg),
       policySummary: {
@@ -533,6 +535,19 @@ export async function createControlPlaneServer(options?: {
       stage: 'proxy',
       message: `Vendor switched: ${previousMode} -> ${parsed.data.mode}`,
     });
+    broadcastState();
+    return { mode: parsed.data.mode, previousMode };
+  });
+
+  app.post('/api/proxy/mode', async (req, reply) => {
+    const parsed = z.object({ mode: z.enum(['enforce', 'shadow']) }).safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(422).send({
+        error: { code: 'VALIDATION_ERROR', message: 'proxy mode must be enforce or shadow' },
+      });
+    }
+    const previousMode = proxy.getMode();
+    proxy.setMode(parsed.data.mode);
     broadcastState();
     return { mode: parsed.data.mode, previousMode };
   });

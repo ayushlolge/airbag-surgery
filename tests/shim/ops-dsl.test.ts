@@ -165,9 +165,10 @@ describe('Airbag Ops DSL interpreter', () => {
   });
 
   it('executes 1000 transforms well under 500 ms', () => {
+    const { user_phone: _oldPhone, ...v2Base } = V1_SAMPLE;
     const raw = JSON.stringify({
       meta: { v: 2 },
-      data: { ...V1_SAMPLE, customer_mobile: '+1-555-0198' },
+      data: { ...v2Base, customer_mobile: '+1-555-0198' },
     });
     const ops = [
       { op: 'unwrap' as const, from: 'data' },

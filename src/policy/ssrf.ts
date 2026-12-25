@@ -54,7 +54,8 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     return false;
   }
   if (family === 6) {
-    if (clean === '::1' || clean === '::') return true;
+    // Normalize fully expanded loopback (0:0:0:0:0:0:0:1) & unspecified (0:0:0:0:0:0:0:0)
+    if (clean === '::1' || clean === '::' || /^(?:0{1,4}:){7}0{0,3}[01]$/.test(clean)) return true;
     if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
     const mappedV4 = parseIpv4MappedIpv6(clean);
     if (mappedV4 !== null) {

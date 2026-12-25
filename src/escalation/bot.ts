@@ -155,7 +155,9 @@ export class EscalationBot {
       return { issue: limited, deduplicated: false, rateLimited: true };
     }
 
-    const title = `[Airbag ${drift.severity}] ${drift.endpointKey}: ${drift.kind}${drift.semanticDetails?.ratio ? ` (${drift.semanticDetails.ratio}x)` : ''}`;
+    const safeTitle = escapeUntrustedMarkdown(
+      `[Airbag ${drift.severity}] ${drift.endpointKey}: ${drift.kind}${drift.semanticDetails?.ratio ? ` (${drift.semanticDetails.ratio}x)` : ''}`
+    );
     const bodyMarkdown = this.buildBody(drift, reason, deadLetter);
 
     let mode: 'github' | 'local' = 'local';
@@ -167,7 +169,7 @@ export class EscalationBot {
         const created = await this.octokit.issues.create({
           owner: this.github.owner,
           repo: this.github.repo,
-          title: escapeUntrustedMarkdown(title),
+          title: safeTitle,
           body: bodyMarkdown,
           labels: ['airbag-escalation', 'do-not-auto-heal'],
         });
@@ -185,7 +187,7 @@ export class EscalationBot {
       number: issueNumber,
       signature: drift.signature,
       endpointKey: drift.endpointKey,
-      title,
+      title: safeTitle,
       bodyMarkdown,
       reason,
       severity: drift.severity === 'CRITICAL' ? 'CRITICAL' : 'WARNING',

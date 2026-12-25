@@ -14,6 +14,7 @@ export interface AirbagProxyOptions {
   upstreamBaseUrl: string;
   detector: DriftDetector;
   tokenizer: PiiTokenizer;
+  mode?: 'enforce' | 'shadow'; // shadow = observe & log proposed shims/blocks without altering live responses
   onEvent?: (event: ProxyEvent) => void;
   onEscalation?: (drift: DriftEvent, reason: string, deadLetter?: DeadLetterRecord) => void | Promise<void>;
   allowLoopbackFromAllowlist?: boolean;
@@ -92,6 +93,7 @@ export class AirbagProxy {
   private readonly onEscalation?: (drift: DriftEvent, reason: string, deadLetter?: DeadLetterRecord) => void | Promise<void>;
   private readonly allowLoopbackFromAllowlist: boolean;
   private readonly fetchImpl: typeof fetch;
+  private mode: 'enforce' | 'shadow';
 
   private readonly activeRules = new Map<string, CompiledShimRule>();
   private readonly ruleVersions = new Map<string, number>();
@@ -119,6 +121,7 @@ export class AirbagProxy {
     this.onEscalation = options.onEscalation;
     this.allowLoopbackFromAllowlist = options.allowLoopbackFromAllowlist ?? false;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.mode = options.mode ?? 'enforce';
   }
 
   private emit(
@@ -239,7 +242,7 @@ export class AirbagProxy {
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined) continue;
       if (k.toLowerCase() === 'host' || k.toLowerCase() === 'content-length') continue;
-      forwardHeaders[k] = Array.isArray(v) ? v[0] ?? '' : v;
+      forwardHeaders[k] = Array.isArray(v) ? v.join(', ') : v;
     }
     const idempotencyKeyPresent = Boolean(getHeaderCaseInsensitive(req.headers, 'idempotency-key'));
 
@@ -288,9 +291,31 @@ export class AirbagProxy {
       responseHeaders[k.toLowerCase()] = v;
     });
 
-    // 4. Bypass 204 / non-JSON / streaming BEFORE buffering the full body!
+    // 4. Bypass 204 / non-JSON / streaming BEFORE buffering the full body (capped at 2 MB!)
     if (upstreamRes.status === 204 || !contentType.toLowerCase().includes('application/json')) {
-      const rawBody = upstreamRes.status === 204 ? '' : await upstreamRes.text();
+      let rawBody = '';
+      if (upstreamRes.status !== 204) {
+        const nonJsonRead = await readBodyCapped(upstreamRes, MAX_INSPECT_BYTES);
+        if (nonJsonRead.oversized) {
+          const overheadMs = preFetchMs + (performance.now() - tPostHeaders);
+          this.recordOverhead(overheadMs);
+          delete responseHeaders['content-length'];
+          delete responseHeaders['content-encoding'];
+          responseHeaders['x-airbag-bypass'] = 'oversized-non-json';
+          return {
+            status: 413,
+            headers: responseHeaders,
+            body: JSON.stringify({ error: { code: 'AIRBAG_PAYLOAD_TOO_LARGE', message: 'Upstream response exceeded 2 MB cap' } }),
+            shimmed: false,
+            blocked: true,
+            ruleId: null,
+            overheadMs,
+            callerVersion,
+            driftEvents: [],
+          };
+        }
+        rawBody = nonJsonRead.text;
+      }
       const overheadMs = preFetchMs + (performance.now() - tPostHeaders);
       this.recordOverhead(overheadMs);
       responseHeaders['x-airbag-bypass'] = 'non-json';
@@ -411,6 +436,25 @@ export class AirbagProxy {
       );
 
       if (criticalSemantic) {
+        if (this.mode === 'shadow') {
+          this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
+          this.emit('WARN', 'detector', `[SHADOW] Would BLOCK ${criticalSemantic.kind} on ${canonicalKey} — live response passed through untouched`);
+          const overheadMs = preFetchMs + (performance.now() - tPost);
+          this.recordOverhead(overheadMs);
+          responseHeaders['x-airbag-mode'] = 'shadow';
+          responseHeaders['x-airbag-shadow-would-block'] = criticalSemantic.kind;
+          return {
+            status: upstreamRes.status,
+            headers: responseHeaders,
+            body: rawBody,
+            shimmed: false,
+            blocked: false,
+            ruleId: null,
+            overheadMs,
+            callerVersion: 'v1',
+            driftEvents,
+          };
+        }
         this.blockedRequests++;
         this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
         const deadLetter: DeadLetterRecord | undefined =
@@ -546,6 +590,25 @@ export class AirbagProxy {
     // 8. Synchronous execution of active non-Turing Ops DSL rule (0 LLM calls!)
     const ruleToApply = this.activeRules.get(canonicalKey) ?? null;
     if (ruleToApply && upstreamRes.status >= 200 && upstreamRes.status < 300) {
+      if (this.mode === 'shadow') {
+        responseHeaders['x-airbag-mode'] = 'shadow';
+        responseHeaders['x-airbag-shadow-rule'] = ruleToApply.rule_id;
+        const overheadMs = preFetchMs + (performance.now() - tPost);
+        this.recordOverhead(overheadMs);
+        this.emit('INFO', 'shim', `[SHADOW] Would apply ${ruleToApply.rule_id} — live response passed through untouched`);
+        return {
+          status: upstreamRes.status,
+          headers: responseHeaders,
+          body: rawBody,
+          shimmed: false,
+          blocked: false,
+          ruleId: ruleToApply.rule_id,
+          overheadMs,
+          callerVersion: 'v1',
+          driftEvents,
+          synthesisResult,
+        };
+      }
       const transformed = applyResponseOps(rawBody, ruleToApply.response_ops);
       if (transformed.ok) {
         this.shimmedRequests++;
@@ -655,6 +718,15 @@ export class AirbagProxy {
       driftEvents,
       synthesisResult,
     };
+  }
+
+  getMode(): 'enforce' | 'shadow' {
+    return this.mode;
+  }
+
+  setMode(mode: 'enforce' | 'shadow'): void {
+    this.mode = mode;
+    this.emit('INFO', 'policy', `Proxy mode set to ${mode.toUpperCase()}`);
   }
 
   getActiveRule(endpointKey: string): CompiledShimRule | null {

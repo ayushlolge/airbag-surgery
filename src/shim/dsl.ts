@@ -329,6 +329,9 @@ export function applyResponseOps(
       if (!Object.hasOwn(current, op.from)) {
         return { ok: false, reason: 'op_failed', detail: `Source key "${op.from}" missing for rename` };
       }
+      if (op.from !== op.to && Object.hasOwn(current, op.to)) {
+        return { ok: false, reason: 'op_failed', detail: `Target key "${op.to}" already exists; refusing silent clobber` };
+      }
       const next: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(current)) {
         const targetKey = k === op.from ? op.to : k;

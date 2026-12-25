@@ -163,6 +163,8 @@ export async function proposeEditsWithOptionalOpenAi(input: {
   checkoutDir: string;
   diagnosticsSummary: string;
   typeDescriptors: Record<string, string>;
+  sourceFiles?: Record<string, string>; // bounded actual src/*.ts contents so LLM can produce valid anchors!
+  retryFeedback?: string;
   openai?: { apiKey: string; model: string };
 }): Promise<PatchProposal> {
   if (!input.openai?.apiKey) {
@@ -170,14 +172,22 @@ export async function proposeEditsWithOptionalOpenAi(input: {
   }
 
   try {
+    const fileSlices = input.sourceFiles
+      ? Object.entries(input.sourceFiles)
+          .map(([path, content]) => `--- ${path} ---\n${content.slice(0, 2000)}`)
+          .join('\n\n')
+      : '(no source files provided)';
+
     const prompt = [
       'Return strict JSON: {"edits":[{"file":"...","symbol":"...","startAnchor":"...","replacement":"...","rationale":"..."}]}.',
-      `Target directory: ${input.checkoutDir}/src/ (never touch tests/).`,
+      `Target directory: ${input.checkoutDir}/src/ (never touch tests/ or types.ts).`,
       `Required capability header: ${input.rule.capability_header}: v2.`,
       `Tokenized v2 shape (no raw values): ${JSON.stringify(input.typeDescriptors)}`,
       `Compiler diagnostics:\n${input.diagnosticsSummary.slice(0, 1500)}`,
-      'Rules: zero `as any`, zero `@ts-ignore`, zero empty catches.',
-    ].join('\n');
+      ...(input.retryFeedback ? [`Previous attempt failed — fix these exact errors:\n${input.retryFeedback.slice(0, 1200)}`] : []),
+      `Current source files:\n${fileSlices}`,
+      'Rules: exact verbatim startAnchor substrings, zero `as any`, zero `@ts-ignore`, zero empty catches.',
+    ].join('\n\n');
 
     const res = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
@@ -194,6 +204,7 @@ export async function proposeEditsWithOptionalOpenAi(input: {
           { role: 'user', content: prompt },
         ],
       }),
+      signal: AbortSignal.timeout(30_000),
     });
 
     if (!res.ok) {
@@ -218,4 +229,22 @@ export async function proposeEditsWithOptionalOpenAi(input: {
   } catch {
     return buildDeterministicPr1Edits(input.rule, input.checkoutDir);
   }
+}
+
+export function collectCheckoutSourceFiles(
+  repoSrcDir: string,
+  checkoutDir: string,
+  readFile: (absPath: string) => string,
+  fileNames: string[]
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of fileNames) {
+    if (name === 'types.ts') continue;
+    try {
+      out[`${checkoutDir}/src/${name}`] = readFile(`${repoSrcDir}/${name}`);
+    } catch {
+      // Skip unreadable optional file
+    }
+  }
+  return out;
 }

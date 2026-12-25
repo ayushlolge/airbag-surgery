@@ -94,12 +94,18 @@ function extractLeaves(
 ): Record<string, LeafSchema> {
   const leaves: Record<string, LeafSchema> = {};
   for (const [key, val] of Object.entries(obj)) {
-    leaves[key] = {
-      path: key,
-      type: inferLeafType(val),
-      format: inferFormat(val, epochYearRange),
-      sampleValue: val,
-    };
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    Object.defineProperty(leaves, key, {
+      value: {
+        path: key,
+        type: inferLeafType(val),
+        format: inferFormat(val, epochYearRange),
+        sampleValue: val,
+      },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return leaves;
 }
@@ -133,7 +139,7 @@ function isNearPowerOf10(ratio: number, tolerance = 0.05): boolean {
   return Math.abs(ratio - target) / target <= tolerance;
 }
 
-const NON_MAGNITUDE_KEY_RE = /^(zip|zip_code|postal|postal_code|port|year|month|day|age)$|(_id|_seq|_code|_num|_number|_zip)$/i;
+const NON_MAGNITUDE_KEY_RE = /^(id|seq|code|num|number|zip|zip_code|postal|postal_code|port|year|month|day|age)$|(_id|_seq|_code|_num|_number|_zip)$/i;
 
 function isTruthyErrorValue(val: unknown): boolean {
   if (val === null || val === undefined || val === false || val === 0 || val === '') return false;
@@ -295,13 +301,21 @@ export class DriftDetector {
     const successAnchorKeys = baselineKeys.filter(
       (k) => !(ERROR_KEYS as readonly string[]).includes(k) && (k.endsWith('_id') || k === 'status' || k === 'amount')
     );
+    // Check root payload plus up to 2 levels of COMMON_ENVELOPES wrappers (e.g. { data: { payload: { error } } })
     const errorCandidates: Array<{ obj: Record<string, unknown>; envKey: string | null }> = [
       { obj: payload, envKey: null },
     ];
     for (const envKey of COMMON_ENVELOPES) {
       const inner = payload[envKey];
       if (inner !== null && typeof inner === 'object' && !Array.isArray(inner)) {
-        errorCandidates.push({ obj: inner as Record<string, unknown>, envKey });
+        const innerObj = inner as Record<string, unknown>;
+        errorCandidates.push({ obj: innerObj, envKey });
+        for (const subKey of COMMON_ENVELOPES) {
+          const sub = innerObj[subKey];
+          if (sub !== null && typeof sub === 'object' && !Array.isArray(sub)) {
+            errorCandidates.push({ obj: sub as Record<string, unknown>, envKey: `${envKey}.${subKey}` });
+          }
+        }
       }
     }
     if (meta.statusCode >= 200 && meta.statusCode < 300) {
@@ -380,7 +394,7 @@ export class DriftDetector {
     const typeChanges: Array<{ path: string; from: JsonLeafType; to: JsonLeafType }> = [];
 
     for (const key of baselineKeys) {
-      if (!(key in observedLeaves)) {
+      if (!Object.hasOwn(observedLeaves, key)) {
         removedPaths.push(baseline.leaves[key]!);
       } else if (baseline.leaves[key]!.type !== observedLeaves[key]!.type) {
         typeChanges.push({

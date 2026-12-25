@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -17,6 +18,7 @@ import type { CompiledShimRule } from '../shim/dsl.js';
 import { checkDiffAntiGaming, type AntiGamingReport } from './anti-gaming.js';
 import {
   buildDeterministicPr1Edits,
+  collectCheckoutSourceFiles,
   proposeEditsWithOptionalOpenAi,
   validateEditPathSafe,
   type StructuredFileEdit,
@@ -165,7 +167,19 @@ export class SurgeryEngine {
       if (absParent !== srcRoot && !absParent.startsWith(srcPrefix)) {
         throw new Error(`Resolved edit target escapes ${this.checkoutDir}/src: ${absPath}`);
       }
-      if (existsSync(absPath)) {
+      let targetExists = existsSync(absPath);
+      if (!targetExists) {
+        try {
+          // Catch dangling symlinks where existsSync returns false!
+          const st = lstatSync(absPath);
+          if (st.isSymbolicLink()) {
+            throw new Error(`Refusing to write through dangling symlink: ${edit.file}`);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('dangling symlink')) throw err;
+        }
+      }
+      if (targetExists) {
         const realTarget = realpathSync(absPath);
         if (!realTarget.startsWith(srcPrefix)) {
           throw new Error(`Resolved symlink target escapes ${this.checkoutDir}/src: ${realTarget}`);
@@ -241,7 +255,13 @@ export class SurgeryEngine {
       if (capturedHeader !== 'v2') {
         return { passed: false, output: `Missing capability header value 'v2' (got '${capturedHeader}')` };
       }
-      const inner = (v2Sample.data ?? v2Sample) as Record<string, unknown>;
+      const unwrapOp = rule.response_ops.find((o) => o.op === 'unwrap');
+      const unwrapKey = unwrapOp?.op === 'unwrap' ? unwrapOp.from : null;
+      const inner = (
+        unwrapKey && unwrapKey in v2Sample && v2Sample[unwrapKey] !== null && typeof v2Sample[unwrapKey] === 'object'
+          ? v2Sample[unwrapKey]
+          : v2Sample.data ?? v2Sample
+      ) as Record<string, unknown>;
       if (receipt.phone !== String(inner[newField] ?? '')) {
         return { passed: false, output: `Receipt phone mismatch: ${receipt.phone}` };
       }
@@ -303,62 +323,121 @@ export class SurgeryEngine {
       // Stage 2: Untyped boundary fallback scan
       const untypedBoundaries = scanUntypedBoundaries(join(workRoot, this.checkoutDir, 'src'));
 
-      // Stage 3: Synthesize remaining structured edits (always excluding types.ts, already applied in Stage 1)
+      // Stage 3-6: Synthesize + Anti-Gaming + tsc with up to 2 real self-healing retries!
       const tokenizer = new PiiTokenizer('surgery-llm-strip');
-      const remainingProposal = this.openai
-        ? await proposeEditsWithOptionalOpenAi({
-            rule,
-            checkoutDir: this.checkoutDir,
-            diagnosticsSummary: errorLines.join('\n'),
-            typeDescriptors: tokenizer.stripValuesForLlm(v2Sample),
-            openai: this.openai,
-          })
-        : proposal;
-      const remainingEdits = remainingProposal.edits.filter(
-        (e) => !e.file.replace(/\\/g, '/').endsWith('/types.ts')
+      const srcDir = join(workRoot, this.checkoutDir, 'src');
+      const sourceFiles = collectCheckoutSourceFiles(
+        srcDir,
+        this.checkoutDir,
+        (p) => readFileSync(p, 'utf8'),
+        ['payment-client.ts', 'checkout-service.ts', 'sms-notifier.ts']
       );
-      if (remainingProposal.source === 'openai') {
-        this.emit('SURGERY', 'surgery', `Stage 3 OpenAI structured patcher proposed ${remainingEdits.length} edit(s) (type-only context)`);
-      }
-      const codeFiles = [typeEdit.file, ...this.applyStructuredEdits(workRoot, remainingEdits)];
-
       const shimRelPath = `${this.shimRuleStorePath}/${rule.rule_id}.yaml`;
       const shimAbsPath = resolve(workRoot, shimRelPath);
-      mkdirSync(resolve(shimAbsPath, '..'), { recursive: true });
-      writeFileSync(shimAbsPath, stringifyYaml(rule), 'utf8');
 
-      // Stage 4: Generate real unified git diff including tracked shim manifest
-      runGit(workRoot, ['add', '-A', this.checkoutDir, this.shimRuleStorePath]);
-      const diff = runGit(workRoot, ['diff', '--cached']);
+      const snapshotOriginals = new Map<string, string>();
+      for (const rel of Object.keys(sourceFiles)) {
+        snapshotOriginals.set(rel, readFileSync(resolve(workRoot, rel), 'utf8'));
+      }
 
-      // Stage 5: Deterministic Anti-Gaming Gate
-      const antiGamingReport = checkDiffAntiGaming({
-        unifiedDiff: diff,
-        baselineAssertionCount: 14,
-        candidateAssertionCount: 14,
-        allowTestEdits: false,
-      });
-      if (!antiGamingReport.passed) {
-        throw new Error(
-          `Anti-Gaming Gate REJECTED PR #1: ${antiGamingReport.violations.map((v) => `${v.rule}@${v.file}`).join(', ')}`
+      const maxRetries = this.openai ? 2 : 0;
+      let retryFeedback: string | undefined;
+      let retriesUsed = 0;
+      let codeFiles: string[] = [typeEdit.file];
+      let diff = '';
+      let antiGamingReport: AntiGamingReport = {
+        passed: false,
+        violations: [],
+        checkedFiles: [],
+        baselineAssertions: 14,
+        candidateAssertions: 14,
+      };
+      let tscSummary = '';
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        // Restore non-types src files cleanly before each retry
+        if (attempt > 0) {
+          retriesUsed = attempt;
+          for (const [rel, content] of snapshotOriginals.entries()) {
+            writeFileSync(resolve(workRoot, rel), content, 'utf8');
+          }
+          runGit(workRoot, ['reset', 'HEAD']);
+          this.emit('SURGERY', 'surgery', `Self-healing retry ${attempt}/${maxRetries} feeding diagnostics back to patcher`);
+        }
+
+        const useOpenAiAttempt = Boolean(this.openai) && attempt < maxRetries;
+        const remainingProposal = useOpenAiAttempt
+          ? await proposeEditsWithOptionalOpenAi({
+              rule,
+              checkoutDir: this.checkoutDir,
+              diagnosticsSummary: errorLines.join('\n'),
+              typeDescriptors: tokenizer.stripValuesForLlm(v2Sample),
+              sourceFiles,
+              retryFeedback,
+              openai: this.openai,
+            })
+          : proposal;
+
+        const remainingEdits = remainingProposal.edits.filter(
+          (e) => !e.file.replace(/\\/g, '/').endsWith('/types.ts')
         );
-      }
-      this.emit('SURGERY', 'surgery', 'Anti-Gaming Gate PASSED (0 suppressions, 0 skips, 0 test edits)');
+        if (remainingProposal.source === 'openai') {
+          this.emit('SURGERY', 'surgery', `Stage 3 OpenAI structured patcher proposed ${remainingEdits.length} edit(s) (type-only context)`);
+        }
 
-      // Stage 6: Re-run real tsc --noEmit (0 errors in src/ required; stale v1 mocks in tests/ flagged explicitly for human PR!)
-      const tscFinal = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, 'tsconfig.json'));
-      const finalErrorLines = tscFinal.output
-        .split(/\r?\n/)
-        .filter((l) => l.includes('error TS'));
-      const srcErrors = finalErrorLines.filter((l) => !/[/\\]tests[/\\]/.test(l));
-      const staleTestFixtureErrors = finalErrorLines.filter((l) => /[/\\]tests[/\\]/.test(l));
-      if (srcErrors.length > 0) {
-        throw new Error(`Post-patch tsc --noEmit FAILED in src/:\n${srcErrors.join('\n')}`);
+        try {
+          codeFiles = [typeEdit.file, ...this.applyStructuredEdits(workRoot, remainingEdits)];
+        } catch (editErr) {
+          retryFeedback = `Anchor/edit error: ${editErr instanceof Error ? editErr.message : String(editErr)}`;
+          if (attempt < maxRetries) continue;
+          // Deterministic safety net on final attempt
+          codeFiles = [
+            typeEdit.file,
+            ...this.applyStructuredEdits(
+              workRoot,
+              proposal.edits.filter((e) => !e.file.replace(/\\/g, '/').endsWith('/types.ts'))
+            ),
+          ];
+        }
+
+        mkdirSync(resolve(shimAbsPath, '..'), { recursive: true });
+        writeFileSync(shimAbsPath, stringifyYaml(rule), 'utf8');
+
+        runGit(workRoot, ['add', '-A', this.checkoutDir, this.shimRuleStorePath]);
+        diff = runGit(workRoot, ['diff', '--cached']);
+
+        // Stage 5: Deterministic Anti-Gaming Gate
+        antiGamingReport = checkDiffAntiGaming({
+          unifiedDiff: diff,
+          baselineAssertionCount: 14,
+          candidateAssertionCount: 14,
+          allowTestEdits: false,
+        });
+        if (!antiGamingReport.passed) {
+          retryFeedback = `Anti-Gaming Gate violations: ${antiGamingReport.violations.map((v) => `${v.rule}@${v.file}: ${v.snippet}`).join('; ')}`;
+          if (attempt < maxRetries) continue;
+          throw new Error(`Anti-Gaming Gate REJECTED PR #1: ${retryFeedback}`);
+        }
+
+        // Stage 6: Re-run real tsc --noEmit (0 errors in src/ required; stale v1 mocks in tests/ flagged explicitly!)
+        const tscFinal = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, 'tsconfig.json'));
+        const finalErrorLines = tscFinal.output.split(/\r?\n/).filter((l) => l.includes('error TS'));
+        const srcErrors = finalErrorLines.filter((l) => !/[/\\]tests[/\\]/.test(l));
+        const staleTestFixtureErrors = finalErrorLines.filter((l) => /[/\\]tests[/\\]/.test(l));
+        if (srcErrors.length > 0) {
+          retryFeedback = `tsc errors in src/:\n${srcErrors.join('\n')}`;
+          if (attempt < maxRetries) continue;
+          throw new Error(`Post-patch tsc --noEmit FAILED in src/:\n${srcErrors.join('\n')}`);
+        }
+        tscSummary =
+          staleTestFixtureErrors.length > 0
+            ? `0 errors in ${this.checkoutDir}/src/ (${staleTestFixtureErrors.length} stale v1 mock fixture ref(s) in tests/ flagged for human review — NOT auto-rewritten)`
+            : 'tsc --noEmit exited 0 (0 errors)';
+        break;
       }
-      const tscSummary =
-        staleTestFixtureErrors.length > 0
-          ? `0 errors in ${this.checkoutDir}/src/ (${staleTestFixtureErrors.length} stale v1 mock fixture ref(s) in tests/ flagged for human review — NOT auto-rewritten)`
-          : 'tsc --noEmit exited 0 (0 errors)';
+
+      const staleTestFixtureErrors = tscSummary.includes('stale v1 mock') ? [tscSummary] : [];
+      this.emit('SURGERY', 'surgery', 'Anti-Gaming Gate PASSED (0 suppressions, 0 skips, 0 test edits)');
       this.emit('SURGERY', 'surgery', `Post-patch tsc --noEmit PASSED: ${tscSummary}`);
 
       // Stage 7: Replay against sanitized v2 fixture (without touching demo-checkout/tests/!)
@@ -447,7 +526,7 @@ export class SurgeryEngine {
           antiGamingReport,
           v2ContractPassed: true,
           v2ContractOutput: v2Contract.output,
-          retriesUsed: 0,
+          retriesUsed,
         },
         createdAt: new Date().toISOString(),
       };
@@ -549,7 +628,10 @@ export class SurgeryEngine {
         mkdirSync(resolve(shimAbs, '..'), { recursive: true });
         writeFileSync(shimAbs, shimYaml, 'utf8');
         runGit(worktreeDir, ['add', shimRelPath]);
-        runGit(worktreeDir, ['-c', 'user.name=Airbag Surgery Bot', '-c', 'user.email=airbag@local', 'commit', '-m', 'chore: snapshot tracked shim from PR #1']);
+        const statusOut = runGit(worktreeDir, ['status', '--porcelain']).trim();
+        if (statusOut.length > 0) {
+          runGit(worktreeDir, ['-c', 'user.name=Airbag Surgery Bot', '-c', 'user.email=airbag@local', 'commit', '-m', 'chore: snapshot tracked shim from PR #1']);
+        }
         runGit(worktreeDir, ['rm', shimRelPath]);
         diff = runGit(worktreeDir, ['diff', '--cached']);
 
@@ -633,7 +715,7 @@ export class SurgeryEngine {
       rollbackUntil,
     };
 
-    this.emit('DRAIN', 'drain', `Opened PR #${prNumber} deleting temporary shim ${shimRelPath} (pending human merge)`);
+    this.emit('DRAIN', 'drain', `Opened PR #${actualNumber} deleting temporary shim ${shimRelPath} (pending human merge)`);
     this.pullRequests.push(record);
     return record;
   }
