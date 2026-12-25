@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Wedge B: Standalone McpDriftGuard
+- Upgraded `McpDriftGuard` (`src/sdk/mcp-drift-guard.ts`) with `observeResult()`, `wrapToolHandler()`, `exportSnapshot()`/`hydrateSnapshot()`, LRU touch, and `expectedArgKeys` drift hints.
+- Added zero-dependency MCP JSON-RPC `stdio` firewall (`src/sdk/mcp-stdio-proxy.ts`) registered as `airbag mcp-guard -- <cmd>` (pure JSON-RPC `stdout`, structured alerts on `stderr`, `--shadow`, `--min-healthy`, `--threshold`).
+- Added runnable demo (`npm run demo:mcp`, `examples/mock-mcp-server.ts`, `scripts/demo-mcp-drift.ts`), Claude/Cursor setup guide (`docs/MCP-DRIFT-GUARD.md`), and E2E suite (`tests/e2e/mcp-drift-wedge.test.ts`).
+
 ## [2.0.0] — 2026-12-25
 - Added MIT `LICENSE`, bumped package version to `2.0.0`, and added `docs/PILOT-SETUP.md`.
 - Hardened Stages 1–3 with independent 5-axis code-review fixes and live `1280×800` browser QA (`7ea0b79`).

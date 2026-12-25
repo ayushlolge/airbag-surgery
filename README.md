@@ -45,6 +45,9 @@ node dist/cli/cli.js proxy --policy airbag.policy.yaml --upstream https://api.ex
 # Run the 500-request steady-state hot-path benchmark
 npm run bench
 
+# Try the standalone MCP silent tool-drift firewall demo (AI agents / Claude / Cursor)
+npm run demo:mcp
+
 # Optional: verify live GitHub Issues, PR #1, and PR #2 on a throwaway demo repo
 npx tsx scripts/verify-github-e2e.ts --confirm-demo-repo
 ```

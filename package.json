@@ -21,7 +21,8 @@
     "test:watch": "vitest",
     "test:checkout": "vitest run --config demo-checkout/vitest.config.ts",
     "bench": "tsx scripts/bench.ts",
-    "cli": "tsx src/cli.ts"
+    "cli": "tsx src/cli.ts",
+    "demo:mcp": "tsx scripts/demo-mcp-drift.ts"
   },
   "dependencies": {
     "@fastify/static": "^11.0.0",

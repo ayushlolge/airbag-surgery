@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStandaloneProxyServer, parseProxyCliArgs } from './cli/proxy-cmd.js';
 import { loadPolicy } from './policy/loader.js';
+import { parseMcpGuardArgs, runMcpStdioProxy } from './sdk/mcp-stdio-proxy.js';
 import { checkDiffAntiGaming } from './surgery/anti-gaming.js';
 
 export function runCli(argv: string[]): { exitCode: number; output: string } {
@@ -64,6 +65,7 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
       '  check-policy [file]      Validate airbag.policy.yaml schema (default: airbag.policy.yaml)',
       '  audit-diff <diff-file>   Run deterministic Anti-Gaming Gate against a unified git diff',
       '  proxy --upstream <url>   Start standalone Airbag proxy (--policy, --state, --seed, --shadow, --admin-token)',
+      '  mcp-guard -- <cmd> ...   Wrap any MCP stdio server to catch silent empty tool-schema drift',
       '  help                     Show this help message',
     ].join('\n'),
   };
@@ -119,6 +121,31 @@ if (isDirect) {
       console.error(`FAIL: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
+  } else if (argv[0] === 'mcp-guard') {
+    const rest = argv.slice(1);
+    const sepIdx = rest.indexOf('--');
+    const flagSlice = sepIdx === -1 ? rest : rest.slice(0, sepIdx);
+    if (flagSlice.includes('--help') || flagSlice.includes('-h')) {
+      console.log(
+        [
+          'Usage: airbag mcp-guard [options] -- <mcp-server-cmd> [args...]',
+          '',
+          'Options:',
+          '  --shadow             Log drift alerts to stderr without rewriting tool responses',
+          '  --min-healthy <n>    Non-empty baseline calls before arming drift alerts (default: 3)',
+          '  --threshold <n>      Consecutive empty results required to alert (default: 1)',
+          '  --help, -h           Show this help message',
+        ].join('\n')
+      );
+      process.exit(0);
+    }
+    const parsed = parseMcpGuardArgs(rest);
+    if (!parsed.ok) {
+      console.error(`FAIL: ${parsed.error}`);
+      process.exit(2);
+    }
+    const exitCode = await runMcpStdioProxy(parsed.args);
+    process.exit(exitCode);
   } else {
     const res = runCli(argv);
     console.log(res.output);
