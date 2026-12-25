@@ -123,6 +123,20 @@ describe('E2E 3-Act Demo Loop (Act 0 -> Act 1 -> Act 2 -> Act 3 PR #1 -> Drain P
     expect(pr1.checks.antiGamingPassed).toBe(true);
     expect(pr1.checks.v2ContractPassed).toBe(true);
     expect(pr1.diff).toContain('X-Airbag-Schema-Version');
+    const pr1Id = (pr1 as { prId?: string }).prId;
+
+    // Guardrail regression: attempting to merge PR #1 via /api/surgery/pr2/merge MUST fail with 409!
+    const badMerge = await fetch(`${cp.url}/api/surgery/pr2/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prId: pr1Id }),
+    });
+    expect(badMerge.status).toBe(409);
+
+    // Unknown API path returns JSON 404 (not SPA index.html) + CSP header present
+    const notFoundApi = await fetch(`${cp.url}/api/does-not-exist`);
+    expect(notFoundApi.status).toBe(404);
+    expect(notFoundApi.headers.get('content-security-policy')).toContain("default-src 'self'");
 
     // Act 3 Drain -> PR #2 open (pending human merge)
     const drainRes = await fetch(`${cp.url}/api/surgery/drain`, {

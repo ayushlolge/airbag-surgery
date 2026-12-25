@@ -86,9 +86,11 @@ export function App() {
           </span>
         </div>
 
-        <nav className="tab-bar" aria-label="View switch">
+        <nav className="tab-bar" role="tablist" aria-label="View switch">
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'console'}
             className={`tab-btn ${tab === 'console' ? 'active' : ''}`}
             onClick={() => setTab('console')}
           >
@@ -96,6 +98,8 @@ export function App() {
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'surgery'}
             className={`tab-btn ${tab === 'surgery' ? 'active' : ''}`}
             onClick={() => setTab('surgery')}
           >

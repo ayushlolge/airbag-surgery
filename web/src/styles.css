@@ -299,7 +299,8 @@ html, body, #root {
 .outcome-title { font-family: var(--mono); font-weight: 700; font-size: 12px; }
 .outcome-ok .outcome-title, .outcome-shim .outcome-title { color: #34d399; }
 .outcome-blocked .outcome-title { color: #f87171; }
-.outcome-meta { font-family: var(--mono); font-size: 11px; color: #cbd5e1; word-break: break-all; }
+.outcome-meta { font-family: var(--mono); font-size: 11px; color: #cbd5e1; overflow-wrap: break-word; }
+.outcome-hash { overflow-wrap: anywhere; }
 
 .policy-box {
   background: #0a101d;

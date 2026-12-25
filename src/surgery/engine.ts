@@ -11,10 +11,16 @@ import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Octokit } from '@octokit/rest';
 import { stringify as stringifyYaml } from 'yaml';
+import { PiiTokenizer } from '../policy/tokenizer.js';
 import type { ProxyEvent } from '../proxy/types.js';
 import type { CompiledShimRule } from '../shim/dsl.js';
 import { checkDiffAntiGaming, type AntiGamingReport } from './anti-gaming.js';
-import { buildDeterministicPr1Edits, validateEditPathSafe, type StructuredFileEdit } from './patcher.js';
+import {
+  buildDeterministicPr1Edits,
+  proposeEditsWithOptionalOpenAi,
+  validateEditPathSafe,
+  type StructuredFileEdit,
+} from './patcher.js';
 
 export interface PullRequestRecord {
   prId: string;
@@ -109,6 +115,7 @@ export class SurgeryEngine {
   private readonly checkoutDir: string;
   private readonly worktreesRoot: string;
   private readonly shimRuleStorePath: string;
+  private readonly openai?: { apiKey: string; model: string };
   private readonly github?: { token: string; owner: string; repo: string; baseBranch?: string };
   private readonly onEvent?: (event: ProxyEvent) => void;
   private readonly pullRequests: PullRequestRecord[] = [];
@@ -120,6 +127,7 @@ export class SurgeryEngine {
     this.checkoutDir = options.checkoutDir ?? 'demo-checkout';
     this.worktreesRoot = resolve(this.repoRoot, options.worktreesRoot ?? '.airbag-worktrees');
     this.shimRuleStorePath = options.shimRuleStorePath ?? 'shims';
+    this.openai = options.openai;
     this.github = options.github;
     this.onEvent = options.onEvent;
   }
@@ -152,9 +160,16 @@ export class SurgeryEngine {
       }
       const absPath = resolve(workRoot, edit.file);
       const srcRoot = realpathSync(resolve(workRoot, this.checkoutDir, 'src'));
+      const srcPrefix = srcRoot.endsWith(sep) ? srcRoot : srcRoot + sep;
       const absParent = realpathSync(resolve(absPath, '..'));
-      if (!absParent.startsWith(srcRoot)) {
+      if (absParent !== srcRoot && !absParent.startsWith(srcPrefix)) {
         throw new Error(`Resolved edit target escapes ${this.checkoutDir}/src: ${absPath}`);
+      }
+      if (existsSync(absPath)) {
+        const realTarget = realpathSync(absPath);
+        if (!realTarget.startsWith(srcPrefix)) {
+          throw new Error(`Resolved symlink target escapes ${this.checkoutDir}/src: ${realTarget}`);
+        }
       }
       const original = readFileSync(absPath, 'utf8').replace(/\r\n/g, '\n');
       const anchor = edit.startAnchor.replace(/\r\n/g, '\n');
@@ -258,6 +273,7 @@ export class SurgeryEngine {
 
     const useWorktree = this.hasGitHead();
     let workRoot = worktreeDir;
+    let pushedToRemote = false;
 
     this.emit('SURGERY', 'surgery', `Starting Surgery PR #${prNumber} in isolated git worktree (${branch})`);
 
@@ -286,8 +302,24 @@ export class SurgeryEngine {
       // Stage 2: Untyped boundary fallback scan
       const untypedBoundaries = scanUntypedBoundaries(join(workRoot, this.checkoutDir, 'src'));
 
-      // Stage 3: Apply remaining structured edits + write tracked shim manifest (shims/<rule_id>.yaml)
-      const remainingEdits = proposal.edits.slice(1);
+      // Stage 3: Synthesize remaining structured edits (optional OpenAI using type-only descriptors, or deterministic)
+      const tokenizer = new PiiTokenizer('surgery-llm-strip');
+      const remainingProposal = this.openai
+        ? await proposeEditsWithOptionalOpenAi({
+            rule,
+            checkoutDir: this.checkoutDir,
+            diagnosticsSummary: errorLines.join('\n'),
+            typeDescriptors: tokenizer.stripValuesForLlm(v2Sample),
+            openai: this.openai,
+          })
+        : { ...proposal, edits: proposal.edits.slice(1) };
+      const remainingEdits =
+        remainingProposal.source === 'openai'
+          ? remainingProposal.edits.filter((e) => !e.file.endsWith('/types.ts'))
+          : remainingProposal.edits;
+      if (remainingProposal.source === 'openai') {
+        this.emit('SURGERY', 'surgery', `Stage 3 OpenAI structured patcher proposed ${remainingEdits.length} edit(s) (type-only context)`);
+      }
       const codeFiles = [typeEdit.file, ...this.applyStructuredEdits(workRoot, remainingEdits)];
 
       const shimRelPath = `${this.shimRuleStorePath}/${rule.rule_id}.yaml`;
@@ -366,6 +398,13 @@ export class SurgeryEngine {
 
       if (this.github) {
         try {
+          runGit(workRoot, [
+            '-c', 'user.name=Airbag Surgery Bot',
+            '-c', 'user.email=airbag@local',
+            'commit', '-m', title,
+          ]);
+          runGit(workRoot, ['push', 'origin', `HEAD:${branch}`]);
+          pushedToRemote = true;
           const octokit = new Octokit({ auth: this.github.token });
           const pr = await octokit.pulls.create({
             owner: this.github.owner,
@@ -378,7 +417,12 @@ export class SurgeryEngine {
           mode = 'github';
           url = pr.data.html_url;
           actualNumber = pr.data.number;
-        } catch {
+        } catch (err) {
+          this.emit(
+            'WARN',
+            'surgery',
+            `GitHub PR #1 creation failed (${err instanceof Error ? err.message : String(err)}); saved locally instead`
+          );
           mode = 'local';
         }
       }
@@ -416,10 +460,12 @@ export class SurgeryEngine {
         } catch {
           safeRemoveUnderRoot(worktreeDir, this.worktreesRoot);
         }
-        try {
-          runGit(this.repoRoot, ['branch', '-D', branch]);
-        } catch {
-          // Ignore if branch was already removed
+        if (!pushedToRemote) {
+          try {
+            runGit(this.repoRoot, ['branch', '-D', branch]);
+          } catch {
+            // Ignore if branch was already removed
+          }
         }
       }
     }

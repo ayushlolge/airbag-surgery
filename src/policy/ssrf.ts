@@ -7,9 +7,26 @@ export interface SsrfCheckResult {
   normalizedOrigin?: string;
 }
 
+function parseIpv4MappedIpv6(ip: string): string | null {
+  const lower = ip.toLowerCase();
+  if (!lower.startsWith('::ffff:')) return null;
+  const suffix = lower.slice('::ffff:'.length);
+  if (isIP(suffix) === 4) return suffix;
+  // Node's URL normalizes [::ffff:127.0.0.1] to hex form [::ffff:7f00:1].
+  const hextets = suffix.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (!hextets) return null;
+  const hi = parseInt(hextets[1]!, 16);
+  const lo = parseInt(hextets[2]!, 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isLoopbackHost(hostname: string): boolean {
   const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1' || normalized.startsWith('127.');
+  if (normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1' || normalized.startsWith('127.')) {
+    return true;
+  }
+  const mappedV4 = parseIpv4MappedIpv6(normalized);
+  return mappedV4 !== null && mappedV4.startsWith('127.');
 }
 
 export function isPrivateOrReservedIp(ip: string): boolean {
@@ -23,13 +40,15 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
     if (a === 192 && b === 168) return true; // RFC1918
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast (224.0.0.0/4) & reserved (240.0.0.0/4)
     return false;
   }
   if (family === 6) {
     if (clean === '::1' || clean === '::') return true;
     if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
-    if (clean.startsWith('::ffff:')) {
-      return isPrivateOrReservedIp(clean.slice('::ffff:'.length));
+    const mappedV4 = parseIpv4MappedIpv6(clean);
+    if (mappedV4 !== null) {
+      return isPrivateOrReservedIp(mappedV4);
     }
     return false;
   }

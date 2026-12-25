@@ -21,7 +21,6 @@ export interface EscalationIssue {
 }
 
 export interface EscalationBotOptions {
-  cooldownMs?: number;
   maxHourlyIssuesPerEndpoint?: number;
   github?: {
     token: string;
@@ -45,6 +44,7 @@ export function escapeUntrustedMarkdown(text: string): string {
 export class EscalationBot {
   private readonly maxHourlyIssuesPerEndpoint: number;
   private readonly github?: { token: string; owner: string; repo: string };
+  private readonly octokit?: Octokit;
   private readonly issuesBySignature = new Map<string, EscalationIssue>();
   private readonly endpointIssueTimestamps = new Map<string, number[]>();
   private nextIssueNumber = 1;
@@ -52,6 +52,9 @@ export class EscalationBot {
   constructor(options: EscalationBotOptions = {}) {
     this.maxHourlyIssuesPerEndpoint = options.maxHourlyIssuesPerEndpoint ?? 5;
     this.github = options.github;
+    if (options.github) {
+      this.octokit = new Octokit({ auth: options.github.token });
+    }
   }
 
   private isRateLimited(endpointKey: string, nowMs: number): boolean {
@@ -159,10 +162,9 @@ export class EscalationBot {
     let issueNumber = this.nextIssueNumber++;
     let url = `#issue-${issueNumber}`;
 
-    if (this.github) {
+    if (this.octokit && this.github) {
       try {
-        const octokit = new Octokit({ auth: this.github.token });
-        const created = await octokit.issues.create({
+        const created = await this.octokit.issues.create({
           owner: this.github.owner,
           repo: this.github.repo,
           title: escapeUntrustedMarkdown(title),

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ControlPlaneSnapshot } from '../types';
 
 interface Props {
@@ -16,6 +16,13 @@ export function SurgeryView({ snapshot, busy, onRunPr1, onRunDrain, onMergePr2 }
   const activePr = (selectedPhase === 'pr2_delete_shim' && pr2) ? pr2 : pr1 ?? pr2;
   const retired = snapshot.retiredRules.length > 0;
   const { drainState } = snapshot;
+
+  // Automatically reveal PR #2 when it opens so the user immediately sees the deletion diff.
+  useEffect(() => {
+    if (pr2) {
+      setSelectedPhase('pr2_delete_shim');
+    }
+  }, [Boolean(pr2)]);
 
   return (
     <div className="surgery-grid">

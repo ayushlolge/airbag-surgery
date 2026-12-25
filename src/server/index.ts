@@ -179,7 +179,8 @@ export async function createControlPlaneServer(options?: {
     : undefined;
 
   const events: ProxyEvent[] = [];
-  const sseClients = new Set<{ raw: NodeJS.WritableStream }>();
+  const sseClients = new Set<{ raw: NodeJS.WritableStream; heartbeat: ReturnType<typeof setInterval> }>();
+  let escEventSeq = 0;
 
   const pushEvent = (event: ProxyEvent) => {
     events.push(event);
@@ -218,7 +219,7 @@ export async function createControlPlaneServer(options?: {
     onEscalation: async (drift, reason, deadLetter) => {
       const { issue, deduplicated } = await escalationBot.escalate({ drift, reason, deadLetter });
       pushEvent({
-        id: `esc_${Date.now().toString(36)}`,
+        id: `esc_${++escEventSeq}`,
         timestamp: new Date().toISOString(),
         level: 'BLOCK',
         stage: 'escalation',
@@ -329,6 +330,19 @@ export async function createControlPlaneServer(options?: {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
+  });
+
+  app.addHook('onClose', async () => {
+    for (const client of sseClients) {
+      clearInterval(client.heartbeat);
+      try {
+        (client.raw as { end?: () => void }).end?.();
+      } catch {
+        // Ignore already-closed socket
+      }
+    }
+    sseClients.clear();
   });
 
   app.get('/api/health', async () => ({
@@ -345,21 +359,23 @@ export async function createControlPlaneServer(options?: {
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
     });
-    const client = { raw: reply.raw };
-    sseClients.add(client);
     reply.raw.write(`event: state\ndata: ${JSON.stringify(buildSnapshot())}\n\n`);
 
-    const heartbeat = setInterval(() => {
-      try {
-        reply.raw.write(`: ping\n\n`);
-      } catch {
-        clearInterval(heartbeat);
-        sseClients.delete(client);
-      }
-    }, 15000);
+    const client: { raw: NodeJS.WritableStream; heartbeat: ReturnType<typeof setInterval> } = {
+      raw: reply.raw,
+      heartbeat: setInterval(() => {
+        try {
+          reply.raw.write(`: ping\n\n`);
+        } catch {
+          clearInterval(client.heartbeat);
+          sseClients.delete(client);
+        }
+      }, 15000),
+    };
+    sseClients.add(client);
 
     req.raw.on('close', () => {
-      clearInterval(heartbeat);
+      clearInterval(client.heartbeat);
       sseClients.delete(client);
     });
     return reply;
@@ -471,6 +487,9 @@ export async function createControlPlaneServer(options?: {
       if (r.shimmed) {
         shimmed++;
         seenTransformHeader = true;
+      }
+      if (r.headers['x-airbag-no-retry'] === 'true') {
+        seenNoRetry = true;
       }
       if (r.blocked) blocked++;
       if (surgery.listPullRequests().some((p) => p.phase === 'pr1_migrate')) {
@@ -591,16 +610,26 @@ export async function createControlPlaneServer(options?: {
     if (!parsed.success) {
       return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'prId required' } });
     }
-    const merged = surgery.markPrMerged(parsed.data.prId);
-    if (!merged) {
+    const target = surgery.listPullRequests().find((p) => p.prId === parsed.data.prId);
+    if (!target) {
       return reply.code(404).send({ error: { code: 'PR_NOT_FOUND', message: 'Pull request not found' } });
     }
+    // Enforce two-phase safety: only an OPEN PR #2 (after zero-v1 drain) may retire an active shim!
+    if (target.phase !== 'pr2_delete_shim' || target.status !== 'open') {
+      return reply.code(409).send({
+        error: {
+          code: 'INVALID_PR_PHASE',
+          message: 'Only an open PR #2 (post zero-v1 drain) may retire the active Airbag shim.',
+        },
+      });
+    }
+    const merged = surgery.markPrMerged(parsed.data.prId);
     const retired = proxy.retireRule(ENDPOINT_KEY);
     broadcastState();
     return {
       merged: true,
       retiredRuleId: retired?.rule_id ?? null,
-      rollbackUntil: merged.rollbackUntil ?? null,
+      rollbackUntil: merged?.rollbackUntil ?? null,
     };
   });
 
@@ -631,12 +660,23 @@ export async function createControlPlaneServer(options?: {
     return snap;
   });
 
-  // Serve built React UI if present
+  // Serve built React UI if present; return JSON 404 for unknown /api/* paths
   const distDir = options?.staticDistDir ?? resolve(ROOT_DIR, 'dist/web');
   if (existsSync(distDir)) {
     await app.register(fastifyStatic, { root: distDir, prefix: '/' });
-    app.setNotFoundHandler((_req, reply) => {
+    app.setNotFoundHandler((req, reply) => {
+      if (req.url.startsWith('/api/')) {
+        return reply.code(404).send({
+          error: { code: 'NOT_FOUND', message: `API route not found: ${req.method} ${req.url}` },
+        });
+      }
       return reply.sendFile('index.html');
+    });
+  } else {
+    app.setNotFoundHandler((req, reply) => {
+      return reply.code(404).send({
+        error: { code: 'NOT_FOUND', message: `Route not found: ${req.method} ${req.url}` },
+      });
     });
   }
 

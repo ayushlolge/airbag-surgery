@@ -21,8 +21,45 @@ export interface AirbagProxyOptions {
 }
 
 const MAX_INSPECT_BYTES = 2 * 1024 * 1024;
+const MAX_DEAD_LETTERS = 200;
+const UPSTREAM_TIMEOUT_MS = 10_000;
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const ROLLBACK_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
+
+async function readBodyCapped(
+  res: Response,
+  maxBytes: number
+): Promise<{ oversized: false; text: string } | { oversized: true }> {
+  const lenHeader = res.headers.get('content-length');
+  if (lenHeader && Number(lenHeader) > maxBytes) {
+    return { oversized: true };
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) return { oversized: true };
+    return { oversized: false, text };
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { oversized: true };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = Buffer.concat(chunks, total);
+  return { oversized: false, text: merged.toString('utf8') };
+}
 
 function sha256Short(text: string, len = 12): string {
   return createHash('sha256').update(text).digest('hex').slice(0, len);
@@ -114,6 +151,13 @@ export class AirbagProxy {
     return sorted[idx]!;
   }
 
+  private pushDeadLetter(record: DeadLetterRecord): void {
+    this.deadLetters.push(record);
+    if (this.deadLetters.length > MAX_DEAD_LETTERS) {
+      this.deadLetters.shift();
+    }
+  }
+
   private pushSample(store: Map<string, Array<Record<string, unknown>>>, key: string, sample: Record<string, unknown>): void {
     let arr = store.get(key);
     if (!arr) {
@@ -163,8 +207,9 @@ export class AirbagProxy {
       };
     }
 
-    // 2. Canonical policy key & caller capability detection (two-phase dual-mode routing)
-    const canonicalKey = resolveCanonicalEndpointKey(this.policy, method, req.path) ?? `${method} ${req.path}`;
+    // 2. Canonical policy key (strip query string) & caller capability detection
+    const cleanPath = req.path.split('?')[0] ?? req.path;
+    const canonicalKey = resolveCanonicalEndpointKey(this.policy, method, cleanPath) ?? `${method} ${cleanPath}`;
     const epPolicy = this.policy.endpoints[canonicalKey];
     const capHeaderName = epPolicy?.drain_gate.capability_header ?? 'X-Airbag-Schema-Version';
     const capVal = getHeaderCaseInsensitive(req.headers, capHeaderName);
@@ -176,18 +221,19 @@ export class AirbagProxy {
     if (callerVersion === 'v2') {
       this.v2HeaderRequests++;
       // If a v2 caller still hits the old path AND an active rule confirmed the route moved, route to v2 path.
-      if (req.path === canonicalKey.split(' ')[1] && activeRule?.route_rewrite?.to_path) {
-        outgoingPath = activeRule.route_rewrite.to_path;
+      if (cleanPath === canonicalKey.split(' ')[1] && activeRule?.route_rewrite?.to_path) {
+        const qs = req.path.includes('?') ? req.path.slice(req.path.indexOf('?')) : '';
+        outgoingPath = `${activeRule.route_rewrite.to_path}${qs}`;
       }
     } else {
       this.v1Requests++;
       this.recentV1Timestamp = new Date().toISOString();
       if (activeRule?.route_rewrite?.to_path && isRouteAliasAllowed(this.policy, canonicalKey, activeRule.route_rewrite.to_path)) {
-        outgoingPath = activeRule.route_rewrite.to_path;
+        const qs = req.path.includes('?') ? req.path.slice(req.path.indexOf('?')) : '';
+        outgoingPath = `${activeRule.route_rewrite.to_path}${qs}`;
       }
     }
 
-    const { sanitized: outHeaders } = stripSensitiveHeaders(req.headers);
     const forwardHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined) continue;
@@ -198,13 +244,14 @@ export class AirbagProxy {
 
     const preFetchMs = performance.now() - t0;
 
-    // 3. Single forward attempt (never auto-retry mutations on non-404 responses!)
+    // 3. Single forward attempt with timeout (never auto-retry mutations on non-404 responses!)
     let upstreamUrl = `${this.upstreamBaseUrl}${outgoingPath}`;
     let upstreamRes = await this.fetchImpl(upstreamUrl, {
       method,
       headers: forwardHeaders,
       body: isMutation || req.body !== undefined ? req.body : undefined,
       redirect: 'manual',
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
 
     let routeMovedTo: string | null = null;
@@ -226,26 +273,23 @@ export class AirbagProxy {
             headers: forwardHeaders,
             body: isMutation || req.body !== undefined ? req.body : undefined,
             redirect: 'manual',
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
           });
         }
       }
     }
 
-    const rawBody = await upstreamRes.text();
-    const tPost = performance.now();
+    const tPostHeaders = performance.now();
     const contentType = upstreamRes.headers.get('content-type') ?? '';
     const responseHeaders: Record<string, string> = {};
     upstreamRes.headers.forEach((v, k) => {
       responseHeaders[k.toLowerCase()] = v;
     });
 
-    // 4. Bypass non-JSON / streaming / 204 / oversized bodies untouched
-    if (
-      upstreamRes.status === 204 ||
-      !contentType.toLowerCase().includes('application/json') ||
-      Buffer.byteLength(rawBody, 'utf8') > MAX_INSPECT_BYTES
-    ) {
-      const overheadMs = preFetchMs + (performance.now() - tPost);
+    // 4. Bypass 204 / non-JSON / streaming BEFORE buffering the full body!
+    if (upstreamRes.status === 204 || !contentType.toLowerCase().includes('application/json')) {
+      const rawBody = upstreamRes.status === 204 ? '' : await upstreamRes.text();
+      const overheadMs = preFetchMs + (performance.now() - tPostHeaders);
       this.recordOverhead(overheadMs);
       responseHeaders['x-airbag-bypass'] = 'non-json';
       return {
@@ -260,6 +304,27 @@ export class AirbagProxy {
         driftEvents: [],
       };
     }
+
+    const bodyRead = await readBodyCapped(upstreamRes, MAX_INSPECT_BYTES);
+    const tPost = performance.now();
+    if (bodyRead.oversized) {
+      const overheadMs = preFetchMs + (tPost - tPostHeaders);
+      this.recordOverhead(overheadMs);
+      responseHeaders['x-airbag-bypass'] = 'oversized';
+      this.emit('WARN', 'proxy', `Oversized JSON payload (>${MAX_INSPECT_BYTES} bytes) bypassed on ${canonicalKey}`);
+      return {
+        status: upstreamRes.status,
+        headers: responseHeaders,
+        body: JSON.stringify({ error: { code: 'AIRBAG_PAYLOAD_TOO_LARGE', message: 'Upstream JSON exceeded 2 MB inspection cap' } }),
+        shimmed: false,
+        blocked: false,
+        ruleId: null,
+        overheadMs,
+        callerVersion,
+        driftEvents: [],
+      };
+    }
+    const rawBody = bodyRead.text;
 
     // 5. Dual-mode v2 caller bypass (returns raw v2 response cleanly!)
     if (callerVersion === 'v2') {
@@ -355,11 +420,12 @@ export class AirbagProxy {
                 noRetryHeaderSent: true,
               }
             : undefined;
-        if (deadLetter) this.deadLetters.push(deadLetter);
+        if (deadLetter) this.pushDeadLetter(deadLetter);
 
+        const { sanitized: safeReqHeaders } = stripSensitiveHeaders(req.headers);
         this.emit('BLOCK', 'detector', `BLOCKED ${criticalSemantic.kind} on ${canonicalKey} (HTTP ${upstreamRes.status}) — refused to guess`, {
           semanticDetails: criticalSemantic.semanticDetails,
-          headersSeen: Object.keys(outHeaders).length,
+          headersSeen: Object.keys(safeReqHeaders).length,
         });
 
         await this.onEscalation?.(
@@ -433,7 +499,7 @@ export class AirbagProxy {
                     noRetryHeaderSent: true,
                   }
                 : undefined;
-            if (deadLetter) this.deadLetters.push(deadLetter);
+            if (deadLetter) this.pushDeadLetter(deadLetter);
 
             this.emit('BLOCK', 'policy', `Refused auto-shim (${synthesisResult.reason}): ${synthesisResult.details}`);
             await this.onEscalation?.(structural, synthesisResult.details, deadLetter);
@@ -505,8 +571,66 @@ export class AirbagProxy {
           synthesisResult,
         };
       }
-      // Graceful fall-through on unexpected shape mismatch (op_failed)
-      this.emit('WARN', 'shim', `Active shim ${ruleToApply.rule_id} skipped: ${transformed.detail}`);
+      // Fail closed & escalate when an active shim can no longer transform a drifted payload (e.g. stacked v2 -> v3 drift!)
+      this.blockedRequests++;
+      const deadLetter: DeadLetterRecord | undefined =
+        epPolicy?.kind === 'mutation'
+          ? {
+              id: `dlq_${Date.now().toString(36)}_${this.blockedRequests}`,
+              endpointKey: canonicalKey,
+              timestamp: new Date().toISOString(),
+              reason: `Active shim ${ruleToApply.rule_id} failed: ${transformed.detail}`,
+              originalHash,
+              sanitizedPayload: isPlainObject(lossless.parsed) ? this.tokenizer.tokenizePayload(lossless.parsed).value : {},
+              idempotencyKeyPresent,
+              noRetryHeaderSent: true,
+            }
+          : undefined;
+      if (deadLetter) this.pushDeadLetter(deadLetter);
+
+      this.emit('BLOCK', 'shim', `Active shim ${ruleToApply.rule_id} op_failed: ${transformed.detail} — escalated`);
+      const fallbackDrift = driftEvents.find((e) => e.kind === 'structural_drift') ?? {
+        eventId: `evt_opfail_${Date.now().toString(36)}`,
+        signature: `opfail_${sha256Short(`${canonicalKey}:${transformed.detail}`, 10)}`,
+        endpointKey: canonicalKey,
+        kind: 'structural_drift' as const,
+        severity: 'CRITICAL' as const,
+        timestamp: new Date().toISOString(),
+        baselineCohortId: 'v1',
+        observedCohortId: 'op_failed',
+        envelopeDetected: null,
+        routeMovedTo: null,
+        removedPaths: [],
+        addedPaths: [],
+        typeChanges: [],
+        sanitizedSample: deadLetter?.sanitizedPayload ?? {},
+      };
+      await this.onEscalation?.(fallbackDrift, `Active shim ${ruleToApply.rule_id} failed to transform response: ${transformed.detail}`, deadLetter);
+
+      const overheadMs = preFetchMs + (performance.now() - tPost);
+      this.recordOverhead(overheadMs);
+      return {
+        status: 422,
+        headers: {
+          'content-type': 'application/json',
+          'x-airbag-no-retry': 'true',
+          'x-airbag-original-hash': `sha256:${originalHash}`,
+          'x-airbag-blocked-kind': 'shim_op_failed',
+        },
+        body: JSON.stringify({
+          error: {
+            code: 'AIRBAG_SHIM_OP_FAILED',
+            message: `Active shim ${ruleToApply.rule_id} could not transform upstream response: ${transformed.detail}`,
+          },
+        }),
+        shimmed: false,
+        blocked: true,
+        ruleId: ruleToApply.rule_id,
+        overheadMs,
+        callerVersion: 'v1',
+        driftEvents,
+        synthesisResult,
+      };
     }
 
     const overheadMs = preFetchMs + (performance.now() - tPost);

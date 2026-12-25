@@ -91,7 +91,7 @@ export class PiiTokenizer {
         digitPositions.push(i);
       }
     }
-    // Preserve leading country/area prefix (first 4 digits) and last 2 digits; replace middle 2-4 digits.
+    // Preserve leading digits and last 2 digits; deterministically replace middle 2 digits.
     const replaceStart = Math.max(1, digitPositions.length - 4);
     const replaceEnd = Math.max(replaceStart, digitPositions.length - 2);
     let cursor = 0;
@@ -114,9 +114,9 @@ export class PiiTokenizer {
       return { value: out, redacted: false };
     }
 
-    if (SECRET_PATTERN.test(out)) {
-      SECRET_PATTERN.lastIndex = 0;
-      out = out.replace(SECRET_PATTERN, '[REDACTED_SECRET]');
+    const replacedSecret = out.replace(SECRET_PATTERN, '[REDACTED_SECRET]');
+    if (replacedSecret !== out) {
+      out = replacedSecret;
       redacted = true;
     }
 
@@ -156,7 +156,14 @@ export class PiiTokenizer {
       if (node !== null && typeof node === 'object') {
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(node)) {
-          out[k] = walk(v, k);
+          // Guard against __proto__ prototype tampering when cloning parsed JSON.
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          Object.defineProperty(out, k, {
+            value: walk(v, k),
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
         }
         return out;
       }
@@ -190,10 +197,21 @@ export class PiiTokenizer {
       return 'unknown';
     };
 
-    if (payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
-      for (const [k, v] of Object.entries(payload)) {
-        out[k] = describe(v, k);
+    const walkDescribe = (node: Record<string, unknown>, prefix: string, depth: number) => {
+      if (depth > 3) return;
+      for (const [k, v] of Object.entries(node)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const fullKey = prefix ? `${prefix}.${k}` : k;
+        if (v !== null && typeof v === 'object' && !Array.isArray(v) && depth < 3) {
+          walkDescribe(v as Record<string, unknown>, fullKey, depth + 1);
+        } else {
+          out[fullKey] = describe(v, k);
+        }
       }
+    };
+
+    if (payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+      walkDescribe(payload as Record<string, unknown>, '', 0);
     }
 
     return out;

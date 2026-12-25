@@ -13,6 +13,15 @@ export function CheckoutPanel({ snapshot, busy, onPay, onBurst }: Props) {
   const last = snapshot.lastResponse;
   const lastBody = (last?.body ?? null) as Record<string, unknown> | null;
   const lastErr = lastBody && typeof lastBody.error === 'object' ? (lastBody.error as { message?: string }) : null;
+  const activeRule = snapshot.activeRules[0];
+  const renameOp = activeRule?.response_ops.find((op) => op.op === 'rename');
+  const unwrapOp = activeRule?.response_ops.find((op) => op.op === 'unwrap');
+  const mappingSummary =
+    renameOp && unwrapOp
+      ? `${String(renameOp.to)} ← ${String(unwrapOp.from)}.${String(renameOp.from)}`
+      : renameOp
+        ? `${String(renameOp.to)} ← ${String(renameOp.from)}`
+        : 'Shim rule active';
 
   return (
     <section className="card" aria-label="Checkout App">
@@ -46,6 +55,7 @@ export function CheckoutPanel({ snapshot, busy, onPay, onBurst }: Props) {
         <button
           type="button"
           className={`caller-btn ${callerVersion === 'v1' ? 'active' : ''}`}
+          aria-pressed={callerVersion === 'v1'}
           onClick={() => setCallerVersion('v1')}
         >
           v1 caller (legacy)
@@ -53,6 +63,7 @@ export function CheckoutPanel({ snapshot, busy, onPay, onBurst }: Props) {
         <button
           type="button"
           className={`caller-btn ${callerVersion === 'v2' ? 'active' : ''}`}
+          aria-pressed={callerVersion === 'v2'}
           onClick={() => setCallerVersion('v2')}
         >
           v2 caller (hdr: v2)
@@ -110,8 +121,8 @@ export function CheckoutPanel({ snapshot, busy, onPay, onBurst }: Props) {
               </>
             ) : last.shimmed ? (
               <>
-                <div className="outcome-meta">user_phone ← data.customer_mobile</div>
-                <div className="outcome-meta">X-Airbag-Transform-Id: {last.headers['x-airbag-transform-id']}</div>
+                <div className="outcome-meta">{mappingSummary}</div>
+                <div className="outcome-meta outcome-hash">X-Airbag-Transform-Id: {last.headers['x-airbag-transform-id']}</div>
                 <div className="outcome-meta">Overhead: {last.overheadMs.toFixed(2)} ms · LLM calls: 0</div>
               </>
             ) : (

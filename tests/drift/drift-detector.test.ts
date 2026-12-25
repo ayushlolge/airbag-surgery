@@ -41,6 +41,13 @@ describe('envelope unwrapper', () => {
     expect(res.envelopeKey).toBeNull();
     expect(res.unwrapped).toEqual(flat);
   });
+
+  it('does NOT unwrap a single-key envelope when Jaccard overlap < threshold', () => {
+    const unrelated = { data: { completely: 1, different: 2, shape: 3 } };
+    const res = detectEnvelopeUnwrap(unrelated, Object.keys(V1_SAMPLE), 0.65);
+    expect(res.envelopeKey).toBeNull();
+    expect(res.unwrapped).toEqual(unrelated);
+  });
 });
 
 describe('DriftDetector cohort & structural detection', () => {

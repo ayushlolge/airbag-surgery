@@ -1,14 +1,25 @@
 import { z } from 'zod';
 
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafePath(path: string): boolean {
+  if (!path) return false;
+  return path.split('.').every((seg) => seg.length > 0 && !FORBIDDEN_PATH_SEGMENTS.has(seg));
+}
+
+const SafePathSchema = z.string().min(1).refine(isSafePath, {
+  message: 'Path cannot contain empty or prototype-polluting segments (__proto__, constructor, prototype)',
+});
+
 const AirbagOpSchema = z.discriminatedUnion('op', [
-  z.object({ op: z.literal('unwrap'), from: z.string().min(1) }),
-  z.object({ op: z.literal('rename'), from: z.string().min(1), to: z.string().min(1) }),
-  z.object({ op: z.literal('move_path'), from: z.string().min(1), to: z.string().min(1) }),
-  z.object({ op: z.literal('pick'), keys: z.array(z.string().min(1)).min(1) }),
+  z.object({ op: z.literal('unwrap'), from: SafePathSchema }),
+  z.object({ op: z.literal('rename'), from: SafePathSchema, to: SafePathSchema }),
+  z.object({ op: z.literal('move_path'), from: SafePathSchema, to: SafePathSchema }),
+  z.object({ op: z.literal('pick'), keys: z.array(SafePathSchema).min(1) }),
   z.object({ op: z.literal('route_map'), to_path: z.string().startsWith('/') }),
   z.object({
     op: z.literal('default_null_opt'),
-    path: z.string().min(1),
+    path: SafePathSchema,
     value: z.union([z.null(), z.string(), z.number(), z.boolean()]),
   }),
 ]);
@@ -119,11 +130,21 @@ export function hasDuplicateJsonKeys(text: string): boolean {
       if (top && top.kind === 'obj') top.expectingKey = false;
       i++;
     } else if (ch === '"') {
-      const str = readString();
-      if (str === null) return false;
+      const rawStr = readString();
+      if (rawStr === null) return false;
       if (top && top.kind === 'obj' && top.expectingKey) {
-        if (top.keys.has(str)) return true;
-        top.keys.add(str);
+        // Decode JSON escape sequences (e.g. "\u0061mount" -> "amount") to prevent parser-differential bypasses.
+        let decoded = rawStr;
+        if (rawStr.includes('\\')) {
+          try {
+            const parsedKey = JSON.parse(`"${rawStr}"`);
+            if (typeof parsedKey === 'string') decoded = parsedKey;
+          } catch {
+            return true; // Malformed escape treated defensively as suspicious
+          }
+        }
+        if (top.keys.has(decoded)) return true;
+        top.keys.add(decoded);
       }
     } else {
       i++;
@@ -160,7 +181,13 @@ function normalizeForDownstream(val: unknown): unknown {
   if (isPlainObject(val)) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val)) {
-      out[k] = normalizeForDownstream(v);
+      if (FORBIDDEN_PATH_SEGMENTS.has(k)) continue;
+      Object.defineProperty(out, k, {
+        value: normalizeForDownstream(v),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
     return out;
   }
@@ -192,38 +219,50 @@ function parseWithRawSentinels(rawJsonText: string): unknown {
 }
 
 function getNestedValue(obj: Record<string, unknown>, path: string): { found: boolean; value: unknown } {
+  if (!isSafePath(path)) return { found: false, value: undefined };
   const parts = path.split('.');
   let cur: unknown = obj;
   for (const part of parts) {
-    if (!isPlainObject(cur) || !(part in cur)) return { found: false, value: undefined };
+    if (!isPlainObject(cur) || !Object.hasOwn(cur, part)) return { found: false, value: undefined };
     cur = cur[part];
   }
   return { found: true, value: cur };
 }
 
 function deleteNestedKey(obj: Record<string, unknown>, path: string): void {
+  if (!isSafePath(path)) return;
   const parts = path.split('.');
   let cur: unknown = obj;
   for (let i = 0; i < parts.length - 1; i++) {
-    if (!isPlainObject(cur)) return;
-    cur = cur[parts[i]!];
+    const part = parts[i]!;
+    if (!isPlainObject(cur) || !Object.hasOwn(cur, part)) return;
+    cur = cur[part];
   }
-  if (isPlainObject(cur)) {
-    delete cur[parts[parts.length - 1]!];
+  const last = parts[parts.length - 1]!;
+  if (isPlainObject(cur) && Object.hasOwn(cur, last)) {
+    delete cur[last];
   }
 }
 
 function setNestedValue(obj: Record<string, unknown>, path: string, value: unknown): void {
+  if (!isSafePath(path)) {
+    throw new Error(`Forbidden path segment in "${path}"`);
+  }
   const parts = path.split('.');
   let cur: Record<string, unknown> = obj;
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i]!;
-    if (!isPlainObject(cur[part])) {
-      cur[part] = {};
+    if (!Object.hasOwn(cur, part) || !isPlainObject(cur[part])) {
+      Object.defineProperty(cur, part, { value: {}, enumerable: true, configurable: true, writable: true });
     }
     cur = cur[part] as Record<string, unknown>;
   }
-  cur[parts[parts.length - 1]!] = value;
+  Object.defineProperty(cur, parts[parts.length - 1]!, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
 }
 
 export function applyResponseOps(
@@ -261,23 +300,33 @@ export function applyResponseOps(
     }
 
     if (op.op === 'unwrap') {
-      const inner = current[op.from];
+      if (!isSafePath(op.from)) {
+        return { ok: false, reason: 'op_failed', detail: `Forbidden envelope key "${op.from}"` };
+      }
+      const inner = Object.hasOwn(current, op.from) ? current[op.from] : undefined;
       if (!isPlainObject(inner)) {
         return { ok: false, reason: 'op_failed', detail: `Envelope key "${op.from}" missing or not an object` };
       }
       current = { ...inner };
       appliedOps.push(`unwrap:${op.from}`);
     } else if (op.op === 'rename') {
-      if (!(op.from in current)) {
+      if (!isSafePath(op.from) || !isSafePath(op.to)) {
+        return { ok: false, reason: 'op_failed', detail: `Forbidden key in rename "${op.from}" -> "${op.to}"` };
+      }
+      if (!Object.hasOwn(current, op.from)) {
         return { ok: false, reason: 'op_failed', detail: `Source key "${op.from}" missing for rename` };
       }
       const next: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(current)) {
-        next[k === op.from ? op.to : k] = v;
+        const targetKey = k === op.from ? op.to : k;
+        Object.defineProperty(next, targetKey, { value: v, enumerable: true, configurable: true, writable: true });
       }
       current = next;
       appliedOps.push(`rename:${op.from}->${op.to}`);
     } else if (op.op === 'move_path') {
+      if (!isSafePath(op.from) || !isSafePath(op.to)) {
+        return { ok: false, reason: 'op_failed', detail: `Forbidden path in move_path` };
+      }
       const src = getNestedValue(current, op.from);
       if (!src.found) {
         return { ok: false, reason: 'op_failed', detail: `Source path "${op.from}" missing for move_path` };
@@ -288,12 +337,21 @@ export function applyResponseOps(
     } else if (op.op === 'pick') {
       const next: Record<string, unknown> = {};
       for (const key of op.keys) {
-        if (key in current) next[key] = current[key];
+        if (!isSafePath(key)) {
+          return { ok: false, reason: 'op_failed', detail: `Forbidden key in pick "${key}"` };
+        }
+        if (Object.hasOwn(current, key)) {
+          Object.defineProperty(next, key, { value: current[key], enumerable: true, configurable: true, writable: true });
+        }
       }
       current = next;
       appliedOps.push(`pick:${op.keys.join(',')}`);
     } else if (op.op === 'default_null_opt') {
-      if (!(op.path in current) || current[op.path] === undefined) {
+      if (!isSafePath(op.path)) {
+        return { ok: false, reason: 'op_failed', detail: `Forbidden path in default_null_opt "${op.path}"` };
+      }
+      const existing = getNestedValue(current, op.path);
+      if (!existing.found || existing.value === undefined) {
         setNestedValue(current, op.path, op.value);
       }
       appliedOps.push(`default_null_opt:${op.path}`);

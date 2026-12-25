@@ -34,7 +34,9 @@ export function ChaosPanel({
 }: Props) {
   const { proofChecklist, activeRules, pullRequests } = snapshot;
   const hasPr1 = pullRequests.some((p) => p.phase === 'pr1_migrate');
-  const hasPr2 = pullRequests.some((p) => p.phase === 'pr2_delete_shim');
+  const pr2 = pullRequests.find((p) => p.phase === 'pr2_delete_shim');
+  const hasPr2 = Boolean(pr2);
+  const pr2Merged = pr2?.status === 'merged';
 
   const checklistRows: Array<{ label: string; done: boolean }> = [
     { label: 'No OpenAPI spec required', done: proofChecklist.noOpenApiRequired },
@@ -110,7 +112,11 @@ export function ChaosPanel({
             onRunDrain();
           }}
         >
-          {hasPr2 ? 'PR #2 Opened (See Surgery Tab)' : 'Simulate 14d Zero-v1 Drain → PR #2'}
+          {pr2Merged
+            ? 'PR #2 Merged (Shim Retired)'
+            : hasPr2
+              ? 'PR #2 Opened (See Surgery Tab)'
+              : 'Simulate 14d Zero-v1 Drain → PR #2'}
         </button>
         <div className="btn-secondary-row">
           <button type="button" className="btn-secondary" onClick={onOpenSurgeryTab}>

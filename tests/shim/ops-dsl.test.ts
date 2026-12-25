@@ -106,6 +106,44 @@ describe('Airbag Ops DSL interpreter', () => {
     if (!res.ok) {
       expect(res.reason).toBe('duplicate_key');
     }
+
+    // Unicode-escaped duplicate key bypass regression (e.g. "\u0061mount" === "amount")
+    const escapedDup = '{"amount":10,"\\u0061mount":999}';
+    expect(parseJsonLosslessCheck(escapedDup).hasDuplicateKeys).toBe(true);
+    const escapedRes = applyResponseOps(escapedDup, [{ op: 'rename', from: 'a', to: 'b' }]);
+    expect(escapedRes.ok).toBe(false);
+    if (!escapedRes.ok) {
+      expect(escapedRes.reason).toBe('duplicate_key');
+    }
+  });
+
+  it('blocks __proto__/constructor/prototype paths and preserves nested default_null_opt values', () => {
+    expect(() =>
+      validateShimRule({
+        rule_id: 'proto_evil',
+        version: 1,
+        endpoint: 'POST /v1/charge',
+        capability_header: 'X-Airbag-Schema-Version',
+        response_ops: [{ op: 'default_null_opt', path: '__proto__.polluted', value: true }],
+        bigint_safe: true,
+        expires_after_zero_v1_days: 14,
+        created_at: new Date().toISOString(),
+        verified_samples: 1,
+        rationale: [],
+        active: true,
+      })
+    ).toThrow();
+
+    const nestedRes = applyResponseOps('{"customer":{"note":"keep-me"}}', [
+      { op: 'default_null_opt', path: 'customer.note', value: null },
+      { op: 'default_null_opt', path: 'customer.missing', value: 'fallback' },
+    ]);
+    expect(nestedRes.ok).toBe(true);
+    if (nestedRes.ok) {
+      expect(JSON.parse(nestedRes.body)).toEqual({
+        customer: { note: 'keep-me', missing: 'fallback' },
+      });
+    }
   });
 
   it('executes 1000 transforms well under 500 ms', () => {

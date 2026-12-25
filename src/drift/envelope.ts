@@ -41,25 +41,29 @@ export function detectEnvelopeUnwrap(
     break;
   }
 
-  if (firstEnvelopeKey) {
+  if (firstEnvelopeKey && bestJaccard >= jaccardThreshold) {
     return { envelopeKey: firstEnvelopeKey, unwrapped: current, jaccard: bestJaccard };
   }
 
-  // Meta-sibling wrapper detection (e.g. { meta: {...}, data: {...} })
+  // Reset before checking meta-sibling wrappers (e.g. { meta: {...}, data: {...} })
+  let siblingEnvelopeKey: string | null = null;
+  let siblingUnwrapped: Record<string, unknown> = payload;
+  let siblingBestJaccard = 0;
+
   for (const candidateKey of COMMON_ENVELOPES) {
-    const inner = current[candidateKey];
+    const inner = payload[candidateKey];
     if (!isPlainObject(inner)) continue;
     const score = jaccardSimilarity(Object.keys(inner), baselineKeys);
-    if (score >= jaccardThreshold && score > bestJaccard) {
-      bestJaccard = score;
-      firstEnvelopeKey = candidateKey;
-      current = inner;
+    if (score >= jaccardThreshold && score > siblingBestJaccard) {
+      siblingBestJaccard = score;
+      siblingEnvelopeKey = candidateKey;
+      siblingUnwrapped = inner;
     }
   }
 
   return {
-    envelopeKey: firstEnvelopeKey,
-    unwrapped: firstEnvelopeKey ? current : payload,
-    jaccard: bestJaccard,
+    envelopeKey: siblingEnvelopeKey,
+    unwrapped: siblingEnvelopeKey ? siblingUnwrapped : payload,
+    jaccard: siblingEnvelopeKey ? siblingBestJaccard : bestJaccard,
   };
 }

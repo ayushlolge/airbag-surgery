@@ -235,4 +235,41 @@ describe('AirbagProxy', () => {
     expect(proxy.restoreRule(active.rule_id)).toBe(true);
     expect(proxy.getActiveRule('POST /v1/charge')?.rule_id).toBe(active.rule_id);
   });
+
+  it('bypasses oversized JSON payloads with x-airbag-bypass: oversized and escalates on active shim op_failed', async () => {
+    const bigProxy = new AirbagProxy({
+      policy: { ...BASE_POLICY, upstream_allowlist: [vendor.url] },
+      upstreamBaseUrl: vendor.url,
+      detector: new DriftDetector(),
+      tokenizer: new PiiTokenizer(),
+      allowLoopbackFromAllowlist: true,
+      fetchImpl: async () =>
+        new Response('x'.repeat(2 * 1024 * 1024 + 512), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    const bigRes = await bigProxy.forward({ method: 'GET', path: '/huge', headers: {} });
+    expect(bigRes.headers['x-airbag-bypass']).toBe('oversized');
+
+    // Active shim op_failed (stacked drift removing data envelope with non-error shape) must fail closed & escalate
+    vendor.setMode('v2_structural');
+    await proxy.forward({
+      method: 'POST',
+      path: '/v1/charge',
+      headers: { 'content-type': 'application/json', 'idempotency-key': 'opfail_setup' },
+      body: JSON.stringify({ amount: 49.99, currency: 'USD', user_phone: '+1-555-0198' }),
+    });
+    vendor.setMode('v2_ambiguous');
+    const opFailRes = await proxy.forward({
+      method: 'POST',
+      path: '/v1/charge',
+      headers: { 'content-type': 'application/json', 'idempotency-key': 'opfail_hit' },
+      body: JSON.stringify({ amount: 49.99, currency: 'USD', user_phone: '+1-555-0198' }),
+    });
+    expect(opFailRes.status).toBe(422);
+    expect(opFailRes.blocked).toBe(true);
+    expect(opFailRes.headers['x-airbag-blocked-kind']).toBe('shim_op_failed');
+    expect(opFailRes.headers['x-airbag-no-retry']).toBe('true');
+  });
 });

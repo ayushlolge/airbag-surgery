@@ -103,7 +103,17 @@ describe('SSRF protection', () => {
     expect(isPrivateOrReservedIp('192.168.1.10')).toBe(true);
     expect(isPrivateOrReservedIp('127.0.0.1')).toBe(true);
     expect(isPrivateOrReservedIp('::1')).toBe(true);
+    expect(isPrivateOrReservedIp('::ffff:7f00:1')).toBe(true);
+    expect(isPrivateOrReservedIp('::ffff:a9fe:a9fe')).toBe(true);
+    expect(isPrivateOrReservedIp('224.0.0.1')).toBe(true);
+    expect(isPrivateOrReservedIp('240.0.0.1')).toBe(true);
     expect(isPrivateOrReservedIp('93.184.216.34')).toBe(false);
+    expect(checkUpstreamUrlAllowed(policy, 'http://[::ffff:127.0.0.1]:4100/v1/charge').allowed).toBe(false);
+    expect(
+      checkUpstreamUrlAllowed(policy, 'http://[::ffff:169.254.169.254]/latest/meta-data/', {
+        allowLoopbackFromAllowlist: true,
+      }).allowed
+    ).toBe(false);
   });
 
   it('allows explicit allowlisted loopback origin only when loopback demo flag is enabled', () => {
@@ -197,5 +207,24 @@ describe('header stripping and PII tokenizer', () => {
       error: 'string:text',
     });
     expect(JSON.stringify(descriptors)).not.toContain('Ignore previous instructions');
+  });
+
+  it('drops __proto__, constructor, and prototype keys safely without tampering prototypes', () => {
+    const tokenizer = new PiiTokenizer('proto-test');
+    const parsed = JSON.parse('{"__proto__":{"polluted":true},"user_phone":"+1-555-0198"}') as Record<string, unknown>;
+    const sanitized = tokenizer.tokenizePayload(parsed).value;
+    expect(Object.getPrototypeOf(sanitized)).toBe(Object.prototype);
+    expect(Object.prototype).not.toHaveProperty('polluted');
+    expect(Object.hasOwn(sanitized, '__proto__')).toBe(false);
+  });
+
+  it('recursively describes nested v2 envelope keys for LLM type-only context', () => {
+    const tokenizer = new PiiTokenizer('nested-llm');
+    const desc = tokenizer.stripValuesForLlm({
+      meta: { api_version: '2.0' },
+      data: { customer_mobile: '+1-555-0198', amount: 49.99 },
+    });
+    expect(desc['data.customer_mobile']).toBe('string:e164_phone');
+    expect(desc['data.amount']).toBe('number:decimal');
   });
 });
