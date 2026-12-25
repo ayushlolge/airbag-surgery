@@ -56,7 +56,23 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   if (family === 6) {
     // Normalize fully expanded loopback (0:0:0:0:0:0:0:1) & unspecified (0:0:0:0:0:0:0:0)
     if (clean === '::1' || clean === '::' || /^(?:0{1,4}:){7}0{0,3}[01]$/.test(clean)) return true;
-    if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
+    // Link-local fe80::/10 (fe80..febf), unique local fc00::/7, multicast ff00::/8, NAT64 64:ff9b::, 6to4 2002::
+    if (/^fe[89ab][0-9a-f]?:/.test(clean) || /^ff[0-9a-f]{0,2}:/.test(clean)) return true;
+    if (clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('64:ff9b:') || clean.startsWith('2002:')) {
+      return true;
+    }
+    // Deprecated IPv4-compatible IPv6 (e.g. ::127.0.0.1 or ::7f00:1)
+    const v4Compat = clean.match(/^::(\d{1,3}(?:\.\d{1,3}){3})$/);
+    if (v4Compat && isIP(v4Compat[1]!) === 4) {
+      return isPrivateOrReservedIp(v4Compat[1]!);
+    }
+    const v4CompatHex = clean.match(/^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (v4CompatHex) {
+      const hi = parseInt(v4CompatHex[1]!, 16);
+      const lo = parseInt(v4CompatHex[2]!, 16);
+      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateOrReservedIp(v4);
+    }
     const mappedV4 = parseIpv4MappedIpv6(clean);
     if (mappedV4 !== null) {
       return isPrivateOrReservedIp(mappedV4);
@@ -80,6 +96,11 @@ export function checkUpstreamUrlAllowed(
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { allowed: false, reason: 'scheme_blocked' };
+  }
+
+  // Reject credentialed URLs (e.g. http://user:pass@host) — origin check alone strips userinfo.
+  if (parsed.username !== '' || parsed.password !== '') {
+    return { allowed: false, reason: 'invalid_url' };
   }
 
   const origin = parsed.origin;

@@ -5,10 +5,15 @@ services:
       dockerfile: Dockerfile
     image: airbag-surgery:local
     read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
       - /tmp
     environment:
       NODE_ENV: production
+      HOME: /tmp
       HOST: 0.0.0.0
       PORT: "3100"
       VENDOR_PORT: "4100"
@@ -22,7 +27,7 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:3100/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+          "const p=process.env.PORT||3100;fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 5s

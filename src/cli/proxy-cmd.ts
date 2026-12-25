@@ -109,23 +109,51 @@ export async function createStandaloneProxyServer(args: ProxyCliArgs): Promise<{
     return report;
   });
 
+  const HOP_BY_HOP_HEADERS = new Set([
+    'content-encoding',
+    'transfer-encoding',
+    'connection',
+    'keep-alive',
+    'content-length',
+  ]);
+
+  // Preserve raw bytes across arbitrary content types (no JSON re-serialization that breaks HMAC signatures).
+  app.removeAllContentTypeParsers();
+  app.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => {
+    done(null, body);
+  });
+
   app.all('/*', async (req, reply) => {
     const bodyText =
-      req.body === undefined
+      req.body === undefined || req.body === null
         ? undefined
-        : typeof req.body === 'string'
-          ? req.body
-          : JSON.stringify(req.body);
-    const res = await proxy.forward({
-      method: req.method,
-      path: req.url,
-      headers: req.headers,
-      body: bodyText,
-    });
-    for (const [k, v] of Object.entries(res.headers)) {
-      reply.header(k, v);
+        : Buffer.isBuffer(req.body)
+          ? req.body.length > 0
+            ? req.body.toString('utf8')
+            : undefined
+          : typeof req.body === 'string'
+            ? req.body
+            : JSON.stringify(req.body);
+    try {
+      const res = await proxy.forward({
+        method: req.method,
+        path: req.url,
+        headers: req.headers,
+        body: bodyText,
+      });
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
+        reply.header(k, v);
+      }
+      return reply.code(res.status).send(res.body);
+    } catch (err) {
+      return reply.code(502).send({
+        error: {
+          code: 'AIRBAG_PROXY_ERROR',
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
     }
-    return reply.code(res.status).send(res.body);
   });
 
   await app.listen({ port: args.port, host: args.host });

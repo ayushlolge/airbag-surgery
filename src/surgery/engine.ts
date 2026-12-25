@@ -23,7 +23,7 @@ import {
   validateEditPathSafe,
   type StructuredFileEdit,
 } from './patcher.js';
-import { runContractReplayInSandbox, runCustomContractVerify } from './sandbox-runner.js';
+import { buildSanitizedChildEnv, runContractReplayInSandbox, runCustomContractVerify } from './sandbox-runner.js';
 
 export interface PullRequestRecord {
   prId: string;
@@ -103,6 +103,7 @@ function runTscCheck(repoRoot: string, tsconfigPath: string): { passed: boolean;
   try {
     execFileSync(process.execPath, [tscEntry, '-p', tsconfigPath, '--noEmit'], {
       cwd: repoRoot,
+      env: buildSanitizedChildEnv(process.env),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 25000,
@@ -419,9 +420,14 @@ export class SurgeryEngine {
           throw new Error(`Anti-Gaming Gate REJECTED PR #1: ${retryFeedback}`);
         }
 
-        // Stage 6: Re-run real tsc --noEmit (0 errors in src/ required; stale v1 mocks in tests/ flagged explicitly!)
+        // Stage 6: Re-run real tsc --noEmit (0 errors in src/ required; non-TS failures like timeout/OOM fail closed!)
         const tscFinal = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
         const finalErrorLines = tscFinal.output.split(/\r?\n/).filter((l) => l.includes('error TS'));
+        if (!tscFinal.passed && finalErrorLines.length === 0) {
+          retryFeedback = `tsc process failed:\n${tscFinal.output}`;
+          if (attempt < maxRetries) continue;
+          throw new Error(`Post-patch tsc --noEmit FAILED:\n${tscFinal.output}`);
+        }
         const srcErrors = finalErrorLines.filter((l) => !/[/\\]tests[/\\]/.test(l));
         const staleTestFixtureErrors = finalErrorLines.filter((l) => /[/\\]tests[/\\]/.test(l));
         if (srcErrors.length > 0) {

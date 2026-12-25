@@ -529,8 +529,13 @@ export class AirbagProxy {
       if (structural && !activeRule) {
         this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
         const quorumRequired = epPolicy?.min_drift_occurrences ?? 1;
-        const seenCount = (this.driftSignatureCounts.get(structural.signature) ?? 0) + 1;
-        this.driftSignatureCounts.set(structural.signature, seenCount);
+        const quorumKey = `${canonicalKey}|${structural.signature}`;
+        if (!this.driftSignatureCounts.has(quorumKey) && this.driftSignatureCounts.size >= 500) {
+          const oldest = this.driftSignatureCounts.keys().next().value;
+          if (oldest !== undefined) this.driftSignatureCounts.delete(oldest);
+        }
+        const seenCount = (this.driftSignatureCounts.get(quorumKey) ?? 0) + 1;
+        this.driftSignatureCounts.set(quorumKey, seenCount);
 
         // Canary quorum damping: avoid thrashing shims on 1-off stray responses during rolling deploys.
         if (seenCount < quorumRequired) {
@@ -575,6 +580,38 @@ export class AirbagProxy {
               rule: synthesisResult.rule,
             });
           } else {
+            if (this.mode === 'shadow') {
+              this.shadowWouldBlockCount++;
+              const sigKey = `${canonicalKey}:refused:${synthesisResult.reason}`;
+              if (this.shadowBlockedSignatures.has(sigKey) || this.shadowBlockedSignatures.size < 200) {
+                this.shadowBlockedSignatures.set(sigKey, (this.shadowBlockedSignatures.get(sigKey) ?? 0) + 1);
+              }
+              if (this.shadowEndpointCounts.has(canonicalKey) || this.shadowEndpointCounts.size < 200) {
+                this.shadowEndpointCounts.set(canonicalKey, (this.shadowEndpointCounts.get(canonicalKey) ?? 0) + 1);
+              }
+              responseHeaders['x-airbag-mode'] = 'shadow';
+              responseHeaders['x-airbag-shadow-would-block'] = synthesisResult.reason;
+              this.emit(
+                'WARN',
+                'policy',
+                `[SHADOW] Would REFUSE auto-shim (${synthesisResult.reason}) on ${canonicalKey} — live response passed through untouched`
+              );
+              const overheadMs = preFetchMs + (performance.now() - tPost);
+              this.recordOverhead(overheadMs);
+              return {
+                status: upstreamRes.status,
+                headers: responseHeaders,
+                body: rawBody,
+                shimmed: false,
+                blocked: false,
+                ruleId: null,
+                overheadMs,
+                callerVersion: 'v1',
+                driftEvents,
+                synthesisResult,
+              };
+            }
+
             this.blockedRequests++;
             const deadLetter: DeadLetterRecord | undefined =
               epPolicy?.kind === 'mutation'
@@ -667,6 +704,10 @@ export class AirbagProxy {
         responseHeaders['x-airbag-original-hash'] = `sha256:${originalHash}`;
         responseHeaders['content-type'] = 'application/json';
         delete responseHeaders['content-length'];
+        delete responseHeaders['content-encoding'];
+        delete responseHeaders['transfer-encoding'];
+        delete responseHeaders['connection'];
+        delete responseHeaders['keep-alive'];
 
         const overheadMs = preFetchMs + (performance.now() - tPost);
         this.recordOverhead(overheadMs);
@@ -871,6 +912,9 @@ export class AirbagProxy {
     const rollbackUntil = new Date(Date.now() + ROLLBACK_DAYS_MS).toISOString();
     const retired = { ...rule, active: false, pending_retirement: false };
     this.retiredRules.set(rule.rule_id, { rule: retired, retiredAt, rollbackUntil });
+    for (const k of this.driftSignatureCounts.keys()) {
+      if (k.startsWith(`${endpointKey}|`)) this.driftSignatureCounts.delete(k);
+    }
     this.emit('DRAIN', 'drain', `Shim ${rule.rule_id} retired; 14d rollback snapshot retained until ${rollbackUntil.slice(0, 10)}`);
     return retired;
   }
@@ -886,6 +930,7 @@ export class AirbagProxy {
 
   clearRouteRewriteForReset(): void {
     this.activeRules.clear();
+    this.driftSignatureCounts.clear();
   }
 
   getTrafficStats(): TrafficStats {

@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
+import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ALLOWED_CHILD_ENV_KEYS = new Set([
@@ -14,6 +16,7 @@ const ALLOWED_CHILD_ENV_KEYS = new Set([
   'NODE_ENV',
 ]);
 
+const ALLOWED_SCRIPT_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts']);
 const SHELL_META_RE = /[;&|`$<>\r\n]/;
 
 /**
@@ -52,12 +55,15 @@ export function runContractReplayInSandbox(input: SandboxReplayInput): { passed:
   const tsxCli = resolve(input.repoRoot, 'node_modules/tsx/dist/cli.mjs');
   const workerPath = resolve(dirname(fileURLToPath(import.meta.url)), 'sandbox-worker.ts');
   const childEnv = buildSanitizedChildEnv(input.env ?? process.env);
+  const nonce = `ab_${randomBytes(12).toString('hex')}`;
+  const prefix = `${nonce}:`;
 
   try {
     const stdout = execFileSync(process.execPath, [tsxCli, workerPath], {
       cwd: input.repoRoot,
       env: childEnv,
       input: JSON.stringify({
+        nonce,
         serviceFile: input.serviceFile,
         capabilityHeader: input.capabilityHeader,
         newField: input.newField,
@@ -69,20 +75,25 @@ export function runContractReplayInSandbox(input: SandboxReplayInput): { passed:
       timeout: input.timeoutMs ?? 15000,
     });
     const lastLine = stdout.trim().split(/\r?\n/).pop() ?? '';
-    const parsed = JSON.parse(lastLine) as { passed: boolean; output: string };
+    if (!lastLine.startsWith(prefix)) {
+      return { passed: false, output: 'Sandbox contract replay rejected: missing integrity nonce on worker output' };
+    }
+    const parsed = JSON.parse(lastLine.slice(prefix.length)) as { passed: boolean; output: string };
     return { passed: Boolean(parsed.passed), output: String(parsed.output) };
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     const stdoutTrim = (e.stdout ?? '').trim();
     if (stdoutTrim) {
       const lastLine = stdoutTrim.split(/\r?\n/).pop() ?? '';
-      try {
-        const parsed = JSON.parse(lastLine) as { passed?: boolean; output?: string };
-        if (typeof parsed.output === 'string') {
-          return { passed: Boolean(parsed.passed), output: parsed.output };
+      if (lastLine.startsWith(prefix)) {
+        try {
+          const parsed = JSON.parse(lastLine.slice(prefix.length)) as { passed?: boolean; output?: string };
+          if (typeof parsed.output === 'string') {
+            return { passed: Boolean(parsed.passed), output: parsed.output };
+          }
+        } catch {
+          // Fall through to diagnostic output
         }
-      } catch {
-        // Fall through to combined diagnostic output
       }
     }
     const out = [e.stdout, e.stderr, e.message].filter(Boolean).join('\n').trim();
@@ -98,8 +109,9 @@ export interface CustomVerifyInput {
 }
 
 /**
- * Execute an arbitrary consumer-repo Node verification script via array-only execFileSync
- * (zero shell interpolation, secret-stripped env, strict metacharacter rejection).
+ * Execute an arbitrary consumer-repo Node verification script via array-only execFileSync.
+ * Blocks shell metacharacters, Node CLI flags (e.g. --env-file, -e, -r, --import), and
+ * script paths escaping `input.cwd`.
  */
 export function runCustomContractVerify(input: CustomVerifyInput): { passed: boolean; output: string } {
   if (!Array.isArray(input.args) || input.args.length === 0) {
@@ -114,9 +126,37 @@ export function runCustomContractVerify(input: CustomVerifyInput): { passed: boo
     }
   }
 
+  const scriptArg = input.args[0]!;
+  if (scriptArg.startsWith('-')) {
+    return {
+      passed: false,
+      output: `Rejected Node CLI flag in contractVerifyArgs[0]: ${scriptArg} (must be a script path inside cwd)`,
+    };
+  }
+  const ext = extname(scriptArg).toLowerCase();
+  if (!ALLOWED_SCRIPT_EXTS.has(ext)) {
+    return {
+      passed: false,
+      output: `Rejected unsupported script extension in contractVerifyArgs[0]: ${scriptArg}`,
+    };
+  }
+  const candidatePath = resolve(input.cwd, scriptArg);
+  if (!existsSync(candidatePath) || !existsSync(input.cwd)) {
+    return { passed: false, output: `Verification script not found: ${scriptArg}` };
+  }
+  const realCwd = realpathSync(input.cwd);
+  const realScript = realpathSync(candidatePath);
+  const cwdPrefix = realCwd.endsWith(sep) ? realCwd : realCwd + sep;
+  if (!realScript.startsWith(cwdPrefix)) {
+    return {
+      passed: false,
+      output: `Rejected script path escaping cwd: ${scriptArg}`,
+    };
+  }
+
   try {
-    const stdout = execFileSync(process.execPath, input.args, {
-      cwd: input.cwd,
+    const stdout = execFileSync(process.execPath, [realScript, ...input.args.slice(1)], {
+      cwd: realCwd,
       env: buildSanitizedChildEnv(input.env ?? process.env),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],

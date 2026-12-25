@@ -675,28 +675,64 @@ export class DriftDetector {
     epochBaselines: Array<{ endpoint: string; entries: Array<[string, EpochUnit]> }>;
     enumBaselines: Array<{ endpoint: string; entries: Array<[string, string[]]> }>;
   }): void {
-    this.reset();
+    if (
+      !state ||
+      !Array.isArray(state.baselines) ||
+      !Array.isArray(state.numericStats) ||
+      !Array.isArray(state.epochBaselines) ||
+      !Array.isArray(state.enumBaselines)
+    ) {
+      return;
+    }
+
+    // Build validated Maps FIRST and swap atomically so malformed snapshots never wipe live baselines.
+    const nextBaselines = new Map<string, SchemaCohort>();
+    const nextCohorts = new Map<string, Map<string, SchemaCohort>>();
     for (const cohort of state.baselines) {
-      this.baselines.set(cohort.endpointKey, cohort);
+      if (!cohort || typeof cohort.endpointKey !== 'string' || typeof cohort.fingerprint !== 'string' || !cohort.leaves) {
+        continue;
+      }
+      nextBaselines.set(cohort.endpointKey, cohort);
       const map = new Map<string, SchemaCohort>();
       map.set(cohort.fingerprint, cohort);
-      this.cohorts.set(cohort.endpointKey, map);
+      nextCohorts.set(cohort.endpointKey, map);
     }
+
+    const nextNumericStats = new Map<string, NumericSeries>();
     for (const s of state.numericStats) {
-      this.numericStats.set(s.key, {
-        values: s.values.slice(-MAX_NUMERIC_SERIES_SAMPLES),
-        nonIntegerCount: s.nonIntegerCount,
-      });
+      if (!s || typeof s.key !== 'string' || !Array.isArray(s.values)) continue;
+      const sliced = s.values.filter((n) => typeof n === 'number' && Number.isFinite(n)).slice(-MAX_NUMERIC_SERIES_SAMPLES);
+      // Recompute nonIntegerCount strictly from the retained slice to avoid drift.
+      const nonIntegerCount = sliced.reduce((acc, n) => acc + (Number.isInteger(n) ? 0 : 1), 0);
+      nextNumericStats.set(s.key, { values: sliced, nonIntegerCount });
     }
+
+    const nextEpochBaselines = new Map<string, Map<string, EpochUnit>>();
     for (const ep of state.epochBaselines) {
-      this.epochBaselines.set(ep.endpoint, new Map(ep.entries));
+      if (!ep || typeof ep.endpoint !== 'string' || !Array.isArray(ep.entries)) continue;
+      nextEpochBaselines.set(ep.endpoint, new Map(ep.entries));
     }
+
+    const nextEnumBaselines = new Map<string, Map<string, Set<string>>>();
     for (const ep of state.enumBaselines) {
-      this.enumBaselines.set(
+      if (!ep || typeof ep.endpoint !== 'string' || !Array.isArray(ep.entries)) continue;
+      nextEnumBaselines.set(
         ep.endpoint,
-        new Map(ep.entries.map(([field, vals]) => [field, new Set(vals)]))
+        new Map(ep.entries.map(([field, vals]) => [field, new Set(Array.isArray(vals) ? vals : [])]))
       );
     }
+
+    this.baselines.clear();
+    for (const [k, v] of nextBaselines) this.baselines.set(k, v);
+    this.cohorts.clear();
+    for (const [k, v] of nextCohorts) this.cohorts.set(k, v);
+    this.numericStats.clear();
+    for (const [k, v] of nextNumericStats) this.numericStats.set(k, v);
+    this.epochBaselines.clear();
+    for (const [k, v] of nextEpochBaselines) this.epochBaselines.set(k, v);
+    this.enumBaselines.clear();
+    for (const [k, v] of nextEnumBaselines) this.enumBaselines.set(k, v);
+    this.eventSeq = 0;
   }
 
   reset(): void {

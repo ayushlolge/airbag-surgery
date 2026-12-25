@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 interface WorkerRequest {
+  nonce: string;
   serviceFile: string;
   capabilityHeader: string;
   newField: string;
@@ -18,9 +19,14 @@ interface CheckoutModule {
   ) => Promise<{ chargeId: string; amount: number; phone: string; status: string }>;
 }
 
+function emitResult(nonce: string, passed: boolean, output: string): void {
+  console.log(`${nonce}:${JSON.stringify({ passed, output })}`);
+}
+
 async function main(): Promise<void> {
   const rawInput = readFileSync(0, 'utf8');
   const req = JSON.parse(rawInput) as WorkerRequest;
+  const nonce = typeof req.nonce === 'string' ? req.nonce : '';
 
   const mod = (await import(`${pathToFileURL(req.serviceFile).href}?t=${Date.now()}`)) as CheckoutModule;
 
@@ -42,17 +48,12 @@ async function main(): Promise<void> {
   );
 
   if (!capturedUrl.endsWith('/v2/payments/charge')) {
-    console.log(JSON.stringify({ passed: false, output: `Unexpected URL: ${capturedUrl}` }));
+    emitResult(nonce, false, `Unexpected URL: ${capturedUrl}`);
     process.exitCode = 1;
     return;
   }
   if (capturedHeader !== 'v2') {
-    console.log(
-      JSON.stringify({
-        passed: false,
-        output: `Missing capability header value 'v2' (got '${capturedHeader}')`,
-      })
-    );
+    emitResult(nonce, false, `Missing capability header value 'v2' (got '${capturedHeader}')`);
     process.exitCode = 1;
     return;
   }
@@ -67,23 +68,20 @@ async function main(): Promise<void> {
   ) as Record<string, unknown>;
 
   if (receipt.phone !== String(inner[req.newField] ?? '')) {
-    console.log(JSON.stringify({ passed: false, output: `Receipt phone mismatch: ${receipt.phone}` }));
+    emitResult(nonce, false, `Receipt phone mismatch: ${receipt.phone}`);
     process.exitCode = 1;
     return;
   }
   if (receipt.amount !== Number(inner.amount)) {
-    console.log(
-      JSON.stringify({ passed: false, output: `Receipt amount mismatch: ${receipt.amount} vs ${inner.amount}` })
-    );
+    emitResult(nonce, false, `Receipt amount mismatch: ${receipt.amount} vs ${inner.amount}`);
     process.exitCode = 1;
     return;
   }
 
-  console.log(
-    JSON.stringify({
-      passed: true,
-      output: `PASS: ${capturedUrl} sent ${req.capabilityHeader}: v2, unwrapped payload, receipt=${receipt.chargeId} (${receipt.amount} USD, ${receipt.phone})`,
-    })
+  emitResult(
+    nonce,
+    true,
+    `PASS: ${capturedUrl} sent ${req.capabilityHeader}: v2, unwrapped payload, receipt=${receipt.chargeId} (${receipt.amount} USD, ${receipt.phone})`
   );
 }
 

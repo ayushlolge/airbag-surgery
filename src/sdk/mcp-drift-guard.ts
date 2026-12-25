@@ -46,6 +46,8 @@ export function isEmptyToolResult(value: unknown): boolean {
   if (keys.length === 0) return true;
 
   // Handle MCP CallToolResult `{ content: [{ type: 'text', text: '{}' }] }`
+  // Skip explicit error tool responses (`isError: true`) — errors are not silent empty drift.
+  if (obj.isError === true) return false;
   if (Array.isArray(obj.content)) {
     if (obj.content.length === 0) return true;
     const allEmptyBlocks = obj.content.every((block) => {
@@ -82,7 +84,7 @@ export class McpDriftGuard {
   constructor(options: McpDriftGuardOptions = {}) {
     this.minHealthySamples = options.minHealthySamples ?? 3;
     this.emptyAlertThreshold = options.emptyAlertThreshold ?? 1;
-    this.maxTrackedTools = options.maxTrackedTools ?? 500;
+    this.maxTrackedTools = Math.max(1, options.maxTrackedTools ?? 500);
     this.onAlert = options.onAlert;
   }
 
