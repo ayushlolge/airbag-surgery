@@ -1,0 +1,22 @@
+rule_id: shim_post_v1_charge_3800535f
+version: 1
+endpoint: POST /v1/charge
+route_rewrite:
+  to_path: /v2/payments/charge
+  allowlisted_host_only: true
+capability_header: X-Airbag-Schema-Version
+response_ops:
+  - op: unwrap
+    from: data
+  - op: rename
+    from: customer_mobile
+    to: user_phone
+bigint_safe: true
+expires_after_zero_v1_days: 14
+created_at: 2026-12-25T17:33:17.238Z
+verified_samples: 1
+rationale:
+  - "Route rewrite allowlisted: POST /v1/charge -> /v2/payments/charge"
+  - "Envelope unwrap allowlisted: envelope_unwrap:data"
+  - "Typed match (1): customer_mobile -> user_phone (formatMatch=true)"
+active: true

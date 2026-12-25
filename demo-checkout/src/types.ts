@@ -10,9 +10,14 @@ export interface ChargeResponse {
   status: 'paid' | 'failed';
   amount: number;
   currency: string;
-  user_phone: string;
+  customer_mobile: string;
   created_at: number;
   ledger_seq: string;
+}
+
+export interface ChargeApiV2Envelope {
+  meta?: { api_version?: string; region?: string };
+  data: ChargeResponse;
 }
 
 export interface CheckoutReceipt {

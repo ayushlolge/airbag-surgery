@@ -15,7 +15,7 @@ export async function processCheckout(
     chargeId: charge.charge_id,
     amount: charge.amount,
     currency: charge.currency,
-    phone: charge.user_phone,
+    phone: charge.customer_mobile,
     smsMessage,
     status: charge.status,
   };
