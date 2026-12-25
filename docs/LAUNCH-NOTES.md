@@ -20,6 +20,7 @@ Ready-to-paste copy and 60-second demo script once you decide to share the repos
 > 1. **Partner API drift without permanent hacks:** sits in front of an upstream API in shadow or enforce mode, heals allowlisted structural breaks (route moves, envelope wraps, renames) with a non-Turing 6-op DSL (`p50 = 0.23 ms`, `p99 = 1.06 ms`, **0 LLM calls in the hot path**), fails closed (`422` + `X-Airbag-No-Retry: true`) on silent `100×` amount/epoch bugs, and opens two-phase PRs using the TypeScript Compiler API (PR #1 migrates callers + adds `X-Airbag-Schema-Version: v2`; PR #2 deletes the temporary shim after zero-v1 drain).
 > 2. **Silent MCP tool-schema drift (`airbag mcp-guard`):** wraps any MCP stdio server and turns sudden post-baseline empty `{}` / `[]` tool responses into explicit `isError: true` alerts on stderr/result so agents don't hallucinate "no results found."
 >
+> Live demo: https://airbag-surgery-demo.onrender.com  
 > Repo: https://github.com/ayushlolge/airbag-surgery  
 > Quick tries: `npm run demo:mcp` or `npm start`  
 > Verified with 30 test suites, live HTTPS shadow pilot, Linux CI + non-root Docker build, and live GitHub Issue + PR #1 / PR #2 runs. Looking for brutal feedback from teams running brittle partner APIs or MCP servers.

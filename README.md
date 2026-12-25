@@ -2,7 +2,10 @@
 
 [![CI](https://github.com/ayushlolge/airbag-surgery/actions/workflows/ci.yml/badge.svg)](https://github.com/ayushlolge/airbag-surgery/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ayushlolge/airbag-surgery)](https://github.com/ayushlolge/airbag-surgery/releases/tag/v2.1.0)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7?logo=render)](https://airbag-surgery-demo.onrender.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+**Live Demo:** https://airbag-surgery-demo.onrender.com *(interactive, read-only policy — may take ~30s to wake on free tier)*
 
 **Zero-downtime runtime API drift absorption via deterministic, non-LLM shims — paired with two-phase, compiler-verified Pull Requests that migrate caller code and safely delete the temporary shim.**
 
