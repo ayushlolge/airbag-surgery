@@ -398,7 +398,7 @@ export async function createStandaloneProxyServer(
         requestId
       );
       if (res.driftEvents.length > 0) persist();
-      return reply.code(res.status).send(res.body);
+      return reply.code(res.status).send(res.rawBodyBuffer ?? res.body);
     } catch (err) {
       logger.error(
         'proxy_error',

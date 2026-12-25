@@ -37,6 +37,7 @@ export interface ProxyForwardResult {
   status: number;
   headers: Record<string, string>;
   body: string;
+  rawBodyBuffer?: Buffer;
   shimmed: boolean;
   blocked: boolean;
   ruleId: string | null;

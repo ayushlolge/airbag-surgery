@@ -27,19 +27,19 @@ const UPSTREAM_TIMEOUT_MS = 10_000;
 const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const ROLLBACK_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
 
-async function readBodyCapped(
+async function readBodyCappedBuffer(
   res: Response,
   maxBytes: number
-): Promise<{ oversized: false; text: string } | { oversized: true }> {
+): Promise<{ oversized: false; buffer: Buffer } | { oversized: true }> {
   const lenHeader = res.headers.get('content-length');
   if (lenHeader && Number(lenHeader) > maxBytes) {
     await res.body?.cancel().catch(() => undefined);
     return { oversized: true };
   }
   if (!res.body) {
-    const text = await res.text();
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) return { oversized: true };
-    return { oversized: false, text };
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > maxBytes) return { oversized: true };
+    return { oversized: false, buffer: Buffer.from(ab) };
   }
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -59,9 +59,19 @@ async function readBodyCapped(
   } finally {
     reader.releaseLock();
   }
-  const merged = Buffer.concat(chunks, total);
-  return { oversized: false, text: merged.toString('utf8') };
+  return { oversized: false, buffer: Buffer.concat(chunks, total) };
 }
+
+async function readBodyCapped(
+  res: Response,
+  maxBytes: number
+): Promise<{ oversized: false; text: string } | { oversized: true }> {
+  const raw = await readBodyCappedBuffer(res, maxBytes);
+  if (raw.oversized) return raw;
+  return { oversized: false, text: raw.buffer.toString('utf8') };
+}
+
+const JSON_CONTENT_TYPE_RE = /\bapplication\/(?:[a-z0-9.+-]+\+)?json\b/i;
 
 function sha256Short(text: string, len = 12): string {
   return createHash('sha256').update(text).digest('hex').slice(0, len);
@@ -269,7 +279,9 @@ export class AirbagProxy {
     if (upstreamRes.status === 404) {
       const movedHeader = upstreamRes.headers.get('x-vendor-new-path');
       if (movedHeader && isRouteAliasAllowed(this.policy, canonicalKey, movedHeader)) {
-        const movedUrl = `${this.upstreamBaseUrl}${movedHeader}`;
+        const qIdx = req.path.indexOf('?');
+        const querySuffix = qIdx !== -1 && !movedHeader.includes('?') ? req.path.slice(qIdx) : '';
+        const movedUrl = `${this.upstreamBaseUrl}${movedHeader}${querySuffix}`;
         const movedSsrf = checkUpstreamUrlAllowed(this.policy, movedUrl, {
           allowLoopbackFromAllowlist: this.allowLoopbackFromAllowlist,
         });
@@ -297,11 +309,11 @@ export class AirbagProxy {
       responseHeaders[k.toLowerCase()] = v;
     });
 
-    // 4. Bypass 204 / non-JSON / streaming BEFORE buffering the full body (capped at 2 MB!)
-    if (upstreamRes.status === 204 || !contentType.toLowerCase().includes('application/json')) {
-      let rawBody = '';
+    // 4. Bypass 204 / non-JSON / binary streaming WITHOUT UTF-8 decoding (preserves exact raw bytes!)
+    if (upstreamRes.status === 204 || !JSON_CONTENT_TYPE_RE.test(contentType)) {
+      let rawBodyBuffer: Buffer | undefined;
       if (upstreamRes.status !== 204) {
-        const nonJsonRead = await readBodyCapped(upstreamRes, MAX_INSPECT_BYTES);
+        const nonJsonRead = await readBodyCappedBuffer(upstreamRes, MAX_INSPECT_BYTES);
         if (nonJsonRead.oversized) {
           const overheadMs = preFetchMs + (performance.now() - tPostHeaders);
           this.recordOverhead(overheadMs);
@@ -320,7 +332,7 @@ export class AirbagProxy {
             driftEvents: [],
           };
         }
-        rawBody = nonJsonRead.text;
+        rawBodyBuffer = nonJsonRead.buffer;
       }
       const overheadMs = preFetchMs + (performance.now() - tPostHeaders);
       this.recordOverhead(overheadMs);
@@ -328,7 +340,8 @@ export class AirbagProxy {
       return {
         status: upstreamRes.status,
         headers: responseHeaders,
-        body: rawBody,
+        body: rawBodyBuffer ? rawBodyBuffer.toString('utf8') : '',
+        rawBodyBuffer,
         shimmed: false,
         blocked: false,
         ruleId: null,
