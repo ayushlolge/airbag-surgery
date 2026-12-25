@@ -9,7 +9,6 @@ COPY tsconfig.json vite.config.ts airbag.policy.yaml ./
 COPY src ./src
 COPY web ./web
 COPY demo-checkout ./demo-checkout
-COPY shims ./shims
 RUN npm run build
 
 # Stage 2: Non-root runtime image (read-only rootfs friendly; proxy + control-plane mode)
@@ -27,10 +26,9 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/demo-checkout ./demo-checkout
-COPY --from=builder /app/shims ./shims
 COPY --from=builder /app/airbag.policy.yaml ./airbag.policy.yaml
 
-RUN mkdir -p /app/.airbag-state && chown -R node:node /app/.airbag-state
+RUN mkdir -p /app/.airbag-state /app/shims && chown -R node:node /app/.airbag-state /app/shims
 
 USER node
 EXPOSE 3100
