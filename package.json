@@ -3,11 +3,15 @@
   "version": "1.0.0",
   "description": "Zero-downtime runtime API drift absorption via deterministic non-LLM shims paired with two-phase, compiler-verified Surgery PRs.",
   "type": "module",
+  "bin": {
+    "airbag": "./dist/cli/cli.js"
+  },
   "private": true,
   "scripts": {
     "dev": "tsx watch src/server/index.ts",
     "start": "tsx src/server/index.ts",
     "build": "tsc --noEmit && vite build",
+    "build:cli": "tsc -p tsconfig.build.json",
     "build:ui": "vite build",
     "typecheck": "tsc --noEmit && tsc -p demo-checkout/tsconfig.json --noEmit",
     "test": "vitest run",

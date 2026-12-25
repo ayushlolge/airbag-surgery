@@ -96,6 +96,7 @@ export class AirbagProxy {
   private mode: 'enforce' | 'shadow';
 
   private readonly activeRules = new Map<string, CompiledShimRule>();
+  private readonly stagedShadowRules = new Map<string, CompiledShimRule>();
   private readonly ruleVersions = new Map<string, number>();
   private readonly retiredRules = new Map<string, { rule: CompiledShimRule; retiredAt: string; rollbackUntil: string }>();
   private readonly recentV2Samples = new Map<string, Array<Record<string, unknown>>>();
@@ -528,6 +529,28 @@ export class AirbagProxy {
       const structural = driftEvents.find((e) => e.kind === 'structural_drift' || e.kind === 'route_moved');
       if (structural && !activeRule) {
         this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
+        if (this.mode === 'shadow' && this.stagedShadowRules.has(canonicalKey)) {
+          const staged = this.stagedShadowRules.get(canonicalKey)!;
+          this.shadowWouldShimCount++;
+          if (this.shadowEndpointCounts.has(canonicalKey) || this.shadowEndpointCounts.size < 200) {
+            this.shadowEndpointCounts.set(canonicalKey, (this.shadowEndpointCounts.get(canonicalKey) ?? 0) + 1);
+          }
+          responseHeaders['x-airbag-mode'] = 'shadow';
+          responseHeaders['x-airbag-shadow-rule'] = staged.rule_id;
+          const overheadMs = preFetchMs + (performance.now() - tPost);
+          this.recordOverhead(overheadMs);
+          return {
+            status: upstreamRes.status,
+            headers: responseHeaders,
+            body: rawBody,
+            shimmed: false,
+            blocked: false,
+            ruleId: staged.rule_id,
+            overheadMs,
+            callerVersion: 'v1',
+            driftEvents,
+          };
+        }
         const quorumRequired = epPolicy?.min_drift_occurrences ?? 1;
         const quorumKey = `${canonicalKey}|${structural.signature}`;
         if (!this.driftSignatureCounts.has(quorumKey) && this.driftSignatureCounts.size >= 500) {
@@ -573,9 +596,39 @@ export class AirbagProxy {
           });
 
           if (synthesisResult.status === 'compiled') {
-            this.activeRules.set(canonicalKey, synthesisResult.rule);
             this.ruleVersions.set(canonicalKey, nextVer);
             this.pushSample(this.verifiedV2Samples, canonicalKey, tokenized);
+            if (this.mode === 'shadow') {
+              // Stage shadow rules separately so toggling shadow -> enforce NEVER auto-activates unreviewed rules.
+              this.stagedShadowRules.set(canonicalKey, synthesisResult.rule);
+              this.shadowWouldShimCount++;
+              if (this.shadowEndpointCounts.has(canonicalKey) || this.shadowEndpointCounts.size < 200) {
+                this.shadowEndpointCounts.set(canonicalKey, (this.shadowEndpointCounts.get(canonicalKey) ?? 0) + 1);
+              }
+              responseHeaders['x-airbag-mode'] = 'shadow';
+              responseHeaders['x-airbag-shadow-rule'] = synthesisResult.rule.rule_id;
+              this.emit(
+                'INFO',
+                'shim',
+                `[SHADOW] Staged rule ${synthesisResult.rule.rule_id} (promote explicitly before enforce)`,
+                { rule: synthesisResult.rule }
+              );
+              const overheadMs = preFetchMs + (performance.now() - tPost);
+              this.recordOverhead(overheadMs);
+              return {
+                status: upstreamRes.status,
+                headers: responseHeaders,
+                body: rawBody,
+                shimmed: false,
+                blocked: false,
+                ruleId: synthesisResult.rule.rule_id,
+                overheadMs,
+                callerVersion: 'v1',
+                driftEvents,
+                synthesisResult,
+              };
+            }
+            this.activeRules.set(canonicalKey, synthesisResult.rule);
             this.emit('SHIM', 'shim', `Compiled non-Turing Ops DSL rule ${synthesisResult.rule.rule_id} (0 LLM calls, verified v2 replay)`, {
               rule: synthesisResult.rule,
             });
@@ -812,7 +865,8 @@ export class AirbagProxy {
     wouldShimCount: number;
     wouldBlockCount: number;
     topDriftedEndpoints: Array<{ endpoint: string; count: number }>;
-    proposedRules: Array<{ rule_id: string; endpoint: string; opsCount: number }>;
+    proposedRules: Array<{ rule_id: string; endpoint: string; opsCount: number; staged: boolean }>;
+    stagedRules: CompiledShimRule[];
     blockedSignatures: Array<{ signature: string; count: number }>;
     markdownSummary: string;
   } {
@@ -824,18 +878,28 @@ export class AirbagProxy {
       .sort((a, b) => b[1] - a[1])
       .slice(0, 20)
       .map(([signature, count]) => ({ signature, count }));
-    const proposedRules = this.getAllRules().map((r) => ({
-      rule_id: r.rule_id,
-      endpoint: r.endpoint,
-      opsCount: r.response_ops.length,
-    }));
+    const stagedRules = [...this.stagedShadowRules.values()];
+    const proposedRules = [
+      ...this.getAllRules().map((r) => ({
+        rule_id: r.rule_id,
+        endpoint: r.endpoint,
+        opsCount: r.response_ops.length,
+        staged: false,
+      })),
+      ...stagedRules.map((r) => ({
+        rule_id: r.rule_id,
+        endpoint: r.endpoint,
+        opsCount: r.response_ops.length,
+        staged: true,
+      })),
+    ];
     const lines = [
       `## Airbag Shadow Pilot Report`,
       `- Mode: \`${this.mode}\``,
       `- Total requests observed: **${this.totalRequests}**`,
       `- Would auto-shim: **${this.shadowWouldShimCount}**`,
       `- Would block (semantic/safety): **${this.shadowWouldBlockCount}**`,
-      `- Proposed shim rules: **${proposedRules.length}**`,
+      `- Proposed shim rules: **${proposedRules.length}** (${stagedRules.length} staged awaiting promotion)`,
       ...(blockedSignatures.length > 0
         ? [`### Blocked Signatures`, ...blockedSignatures.map((b) => `- \`${b.signature}\`: ${b.count}`)]
         : []),
@@ -848,9 +912,27 @@ export class AirbagProxy {
       wouldBlockCount: this.shadowWouldBlockCount,
       topDriftedEndpoints,
       proposedRules,
+      stagedRules,
       blockedSignatures,
       markdownSummary: lines.join('\n'),
     };
+  }
+
+  getStagedShadowRules(): CompiledShimRule[] {
+    return [...this.stagedShadowRules.values()];
+  }
+
+  promoteShadowRule(endpointKey: string): CompiledShimRule | null {
+    const staged = this.stagedShadowRules.get(endpointKey);
+    if (!staged) return null;
+    this.stagedShadowRules.delete(endpointKey);
+    this.activeRules.set(endpointKey, staged);
+    this.emit('SHIM', 'policy', `Promoted staged shadow rule ${staged.rule_id} to active enforce rules`);
+    return staged;
+  }
+
+  getOverheadSamples(): number[] {
+    return [...this.overheadSamples];
   }
 
   getMode(): 'enforce' | 'shadow' {
@@ -930,6 +1012,7 @@ export class AirbagProxy {
 
   clearRouteRewriteForReset(): void {
     this.activeRules.clear();
+    this.stagedShadowRules.clear();
     this.driftSignatureCounts.clear();
   }
 
@@ -972,6 +1055,7 @@ export class AirbagProxy {
 
   resetAll(): void {
     this.activeRules.clear();
+    this.stagedShadowRules.clear();
     this.retiredRules.clear();
     this.ruleVersions.clear();
     this.recentV2Samples.clear();

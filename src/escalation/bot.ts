@@ -23,12 +23,14 @@ export interface EscalationIssue {
 
 export interface EscalationBotOptions {
   maxHourlyIssuesPerEndpoint?: number;
+  maxTrackedIssues?: number;
   github?: {
     token: string;
     owner: string;
     repo: string;
   };
   alertWebhook?: AlertWebhookOptions;
+  onWebhookFailure?: (info: { issueNumber: number; endpointKey: string; reason: string }) => void;
 }
 
 /**
@@ -45,8 +47,10 @@ export function escapeUntrustedMarkdown(text: string): string {
 
 export class EscalationBot {
   private readonly maxHourlyIssuesPerEndpoint: number;
+  private readonly maxTrackedIssues: number;
   private readonly github?: { token: string; owner: string; repo: string };
   private readonly alertWebhook?: AlertWebhookOptions;
+  private readonly onWebhookFailure?: (info: { issueNumber: number; endpointKey: string; reason: string }) => void;
   private readonly octokit?: Octokit;
   private readonly issuesBySignature = new Map<string, EscalationIssue>();
   private readonly endpointIssueTimestamps = new Map<string, number[]>();
@@ -54,8 +58,10 @@ export class EscalationBot {
 
   constructor(options: EscalationBotOptions = {}) {
     this.maxHourlyIssuesPerEndpoint = options.maxHourlyIssuesPerEndpoint ?? 5;
+    this.maxTrackedIssues = Math.max(10, options.maxTrackedIssues ?? 500);
     this.github = options.github;
     this.alertWebhook = options.alertWebhook;
+    this.onWebhookFailure = options.onWebhookFailure;
     if (options.github) {
       this.octokit = new Octokit({ auth: options.github.token });
     }
@@ -204,14 +210,22 @@ export class EscalationBot {
       deadLetterId: deadLetter?.id,
     };
 
+    if (!this.issuesBySignature.has(drift.signature) && this.issuesBySignature.size >= this.maxTrackedIssues) {
+      const oldest = this.issuesBySignature.keys().next().value;
+      if (oldest !== undefined) this.issuesBySignature.delete(oldest);
+    }
     this.issuesBySignature.set(drift.signature, issue);
+    if (!this.endpointIssueTimestamps.has(drift.endpointKey) && this.endpointIssueTimestamps.size >= 200) {
+      const oldestEp = this.endpointIssueTimestamps.keys().next().value;
+      if (oldestEp !== undefined) this.endpointIssueTimestamps.delete(oldestEp);
+    }
     const history = this.endpointIssueTimestamps.get(drift.endpointKey) ?? [];
     history.push(nowMs);
     this.endpointIssueTimestamps.set(drift.endpointKey, history);
 
     // Send outbound alert webhook ONLY on newly created issues (never on deduplicated repeats!)
     if (this.alertWebhook) {
-      await sendAlertWebhook(this.alertWebhook, {
+      const webhookResult = await sendAlertWebhook(this.alertWebhook, {
         issueNumber: issue.number,
         title: issue.title,
         severity: issue.severity,
@@ -219,6 +233,13 @@ export class EscalationBot {
         reason: escapeUntrustedMarkdown(reason),
         url: issue.url,
       });
+      if (!webhookResult.sent) {
+        this.onWebhookFailure?.({
+          issueNumber: issue.number,
+          endpointKey: issue.endpointKey,
+          reason: webhookResult.reason ?? 'unknown webhook delivery error',
+        });
+      }
     }
 
     return { issue, deduplicated: false };

@@ -1,0 +1,24 @@
+# Changelog
+
+## Unreleased — Stage 1 Pilot Readiness
+- Added structured JSON logger (`src/observability/logger.ts`) with `x-request-id` correlation IDs, entry-point attribution, and secret redaction.
+- Added Prometheus latency histogram (`airbag_proxy_overhead_ms_bucket`) and alert runbooks (`docs/runbooks/airbag-alerts.md`).
+- Separated shadow-mode compiled rules into `stagedShadowRules` with explicit promotion (`promoteShadowRule`, `POST /api/shadow/promote`, `POST /_airbag/shadow/promote`).
+- Extended `DriftDetector` baseline recording and semantic guards (magnitude, epoch, enum) to depth-2 nested plain objects.
+- Upgraded standalone `airbag proxy` CLI with `--state`, `--seed`, `--admin-token` (constant-time Bearer auth on `/_airbag/metrics` & `/_airbag/shadow-report`), and `onEscalation` webhook/GitHub alerts.
+- Surfaced outbound alert webhook delivery failures in `EscalationBot` and pruned bounded timestamp history.
+- Added `tsconfig.build.json`, `npm run build:cli`, and `bin.airbag` entrypoint (`dist/app/src/cli.js`).
+
+## V2 (`7d655b9`)
+- Baseline cohort + stratum stats persistence across restarts (`DriftDetector.exportState` / `hydrateState`).
+- Canary quorum damping (`min_drift_occurrences`).
+- Standalone `airbag proxy` CLI, `GET /api/shadow/report`, and SSRF/DNS-validated outbound alert webhook notifier.
+- Secret-stripped child subprocess sandbox runner (`src/surgery/sandbox-runner.ts`), `contractVerifyArgs`, and `scripts/verify-github-e2e.ts`.
+- Depth-2 nested object leaf flattening + end-to-end `move_path`, non-root `Dockerfile` / `docker-compose.yml`, and `McpDriftGuard` PoC.
+- Fixed all 3 Critical and 6 Required code-review findings with regression suite (`tests/e2e/v2-review-fixes.test.ts`).
+
+## V1.5 (`27bc2a3`)
+- Tier 1–3 hardening: OpenAI retry feedback loop, shadow dry-run mode, atomic snapshot persistence, post-HMAC webhook SDK, CLI `check-policy` / `audit-diff`, Bearer `AIRBAG_ADMIN_TOKEN`, Prometheus `/metrics`, `zod@4.6.7`, `@fastify/static@11.0.0` (0 audit vulns).
+
+## V1 (`33b4236`)
+- Core 9 modules, interactive dark-mode React 19 + Fastify SSE control plane, and 10 rounds of QA/hardening (`9.4/10` fresh review).

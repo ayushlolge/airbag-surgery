@@ -7,6 +7,7 @@ import fastifyStatic from '@fastify/static';
 import { z } from 'zod';
 import { DriftDetector } from '../drift/detector.js';
 import { EscalationBot, type EscalationIssue } from '../escalation/bot.js';
+import { createLogger, formatOverheadHistogramPrometheus, getOrCreateRequestId } from '../observability/logger.js';
 import { StatePersistenceStore } from '../persistence/store.js';
 import { loadPolicy } from '../policy/loader.js';
 import { PiiTokenizer } from '../policy/tokenizer.js';
@@ -221,6 +222,7 @@ export async function createControlPlaneServer(options?: {
     }
   };
 
+  const logger = createLogger('control_plane');
   const escalationBot = new EscalationBot({
     github: githubCfg
       ? { token: githubCfg.token, owner: githubCfg.owner, repo: githubCfg.repo }
@@ -228,6 +230,7 @@ export async function createControlPlaneServer(options?: {
     alertWebhook: process.env.ALERT_WEBHOOK_URL
       ? { webhookUrl: process.env.ALERT_WEBHOOK_URL }
       : undefined,
+    onWebhookFailure: (info) => logger.warn('alert_webhook_failed', info),
   });
 
   let lastResponse: ControlPlaneSnapshot['lastResponse'] = null;
@@ -395,8 +398,9 @@ export async function createControlPlaneServer(options?: {
 
   const app = Fastify({ logger: false });
 
-  // Security headers on every response
-  app.addHook('onSend', async (_req, reply) => {
+  // Security headers & correlation IDs on every response
+  app.addHook('onSend', async (req, reply) => {
+    reply.header('x-request-id', getOrCreateRequestId(req.headers));
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'no-referrer');
@@ -472,6 +476,10 @@ export async function createControlPlaneServer(options?: {
       '# TYPE airbag_proxy_mode gauge',
       `airbag_proxy_mode{mode="enforce"} ${activeMode === 'enforce' ? 1 : 0}`,
       `airbag_proxy_mode{mode="shadow"} ${activeMode === 'shadow' ? 1 : 0}`,
+      '# HELP airbag_staged_shadow_rules Shadow-mode compiled rules awaiting explicit promotion.',
+      '# TYPE airbag_staged_shadow_rules gauge',
+      `airbag_staged_shadow_rules ${proxy.getStagedShadowRules().length}`,
+      ...formatOverheadHistogramPrometheus(proxy.getOverheadSamples()),
       '',
     ];
     return reply.header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8').send(lines.join('\n'));
@@ -484,6 +492,23 @@ export async function createControlPlaneServer(options?: {
       return reply.header('Content-Type', 'text/markdown; charset=utf-8').send(report.markdownSummary);
     }
     return report;
+  });
+
+  app.post('/api/shadow/promote', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
+    const parsed = z.object({ endpoint: z.string().min(1) }).safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'endpoint required' } });
+    }
+    const promoted = proxy.promoteShadowRule(parsed.data.endpoint);
+    if (!promoted) {
+      return reply.code(404).send({
+        error: { code: 'NO_STAGED_RULE', message: `No staged shadow rule for ${parsed.data.endpoint}` },
+      });
+    }
+    persistNow();
+    broadcastState();
+    return { promoted: true, rule: promoted };
   });
 
   app.get('/api/state', async () => buildSnapshot());

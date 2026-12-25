@@ -175,6 +175,42 @@ function makeSignature(endpointKey: string, kind: string, detailKeys: string[]):
   return createHash('sha256').update(raw).digest('hex').slice(0, 12);
 }
 
+function readDotOrFlatValue(obj: Record<string, unknown>, path: string): unknown {
+  if (Object.hasOwn(obj, path)) return obj[path];
+  if (!path.includes('.')) return undefined;
+  let cur: unknown = obj;
+  for (const seg of path.split('.')) {
+    if (cur === null || typeof cur !== 'object' || Array.isArray(cur) || !Object.hasOwn(cur, seg)) {
+      return undefined;
+    }
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
+function collectFlatLeafEntries(
+  obj: Record<string, unknown>,
+  prefix = '',
+  depth = 0,
+  out: Array<[string, unknown]> = []
+): Array<[string, unknown]> {
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const fullPath = prefix ? `${prefix}.${k}` : k;
+    if (isPlainObject(v) && depth < MAX_LEAF_DEPTH) {
+      const childKeys = Object.keys(v).filter(
+        (ck) => ck !== '__proto__' && ck !== 'constructor' && ck !== 'prototype'
+      );
+      if (childKeys.length > 0) {
+        collectFlatLeafEntries(v, fullPath, depth + 1, out);
+        continue;
+      }
+    }
+    out.push([fullPath, v]);
+  }
+  return out;
+}
+
 export class DriftDetector {
   private readonly minSemanticSampleFloor: number;
   private readonly envelopeJaccardThreshold: number;
@@ -213,7 +249,7 @@ export class DriftDetector {
   private buildStratum(endpointKey: string, obj: Record<string, unknown>): string {
     const { stratifyBy } = this.getConfig(endpointKey);
     if (stratifyBy.length === 0) return 'default';
-    return stratifyBy.map((k) => String(obj[k] ?? 'unknown')).join(':');
+    return stratifyBy.map((k) => String(readDotOrFlatValue(obj, k) ?? 'unknown')).join(':');
   }
 
   private recordBaselineSample(endpointKey: string, obj: Record<string, unknown>): void {
@@ -232,7 +268,7 @@ export class DriftDetector {
       this.enumBaselines.set(endpointKey, epEnums);
     }
 
-    for (const [key, val] of Object.entries(obj)) {
+    for (const [key, val] of collectFlatLeafEntries(obj)) {
       if (typeof val === 'number' && Number.isFinite(val)) {
         // Epoch baseline tracking
         const epoch = detectEpochUnit(val, cfg.epochYearRange);
@@ -488,7 +524,8 @@ export class DriftDetector {
     const epEpochs = this.epochBaselines.get(endpointKey);
     const epEnums = this.enumBaselines.get(endpointKey);
 
-    for (const [key, val] of Object.entries(unwrapped)) {
+    for (const [key, val] of collectFlatLeafEntries(unwrapped)) {
+      const leafKey = key.includes('.') ? key.slice(key.lastIndexOf('.') + 1) : key;
       if (typeof val === 'number' && Number.isFinite(val)) {
         // 4a. Epoch precision jump
         const baseEpochUnit = epEpochs?.get(key);
@@ -537,7 +574,7 @@ export class DriftDetector {
         }
 
         // 4b. Stratified Magnitude / Unit Scale shift (skip refunds/zeros <= 0 & categorical code/ID fields)
-        if (val > 0 && !NON_MAGNITUDE_KEY_RE.test(key)) {
+        if (val > 0 && !NON_MAGNITUDE_KEY_RE.test(leafKey)) {
           const statKey = `${endpointKey}|${key}|${stratum}`;
           const series = this.numericStats.get(statKey);
           if (series && series.values.length > 0) {
@@ -587,7 +624,7 @@ export class DriftDetector {
       } else if (typeof val === 'string' && epEnums?.has(key)) {
         // 4c. Low-cardinality status/enum disappearance check
         const seen = epEnums.get(key)!;
-        const isCriticalEnumKey = key === 'status' || key === 'state' || key === 'currency';
+        const isCriticalEnumKey = leafKey === 'status' || leafKey === 'state' || leafKey === 'currency';
         if (isCriticalEnumKey && seen.size > 0 && seen.size <= 10 && !seen.has(val)) {
           this.eventSeq++;
           events.push({
