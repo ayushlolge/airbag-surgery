@@ -30,6 +30,7 @@ interface NumericSeries {
 }
 
 const MAX_NUMERIC_SERIES_SAMPLES = 500;
+const MAX_LEAF_DEPTH = 2;
 const ERROR_KEYS = ['error', 'errors', 'err', 'failure'] as const;
 const PHONE_FORMAT_RE = /^\+?[\d(][\d\-\s()]{6,}\d$/;
 const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -89,16 +90,32 @@ function inferFormat(value: unknown, epochYearRange: [number, number]): LeafForm
   return 'plain';
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function extractLeaves(
   obj: Record<string, unknown>,
-  epochYearRange: [number, number]
+  epochYearRange: [number, number],
+  prefix = '',
+  depth = 0,
+  out: Record<string, LeafSchema> = {}
 ): Record<string, LeafSchema> {
-  const leaves: Record<string, LeafSchema> = {};
   for (const [key, val] of Object.entries(obj)) {
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-    Object.defineProperty(leaves, key, {
+    const fullPath = prefix ? `${prefix}.${key}` : key;
+    if (isPlainObject(val) && depth < MAX_LEAF_DEPTH) {
+      const childKeys = Object.keys(val).filter(
+        (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype'
+      );
+      if (childKeys.length > 0) {
+        extractLeaves(val, epochYearRange, fullPath, depth + 1, out);
+        continue;
+      }
+    }
+    Object.defineProperty(out, fullPath, {
       value: {
-        path: key,
+        path: fullPath,
         type: inferLeafType(val),
         format: inferFormat(val, epochYearRange),
         sampleValue: val,
@@ -108,7 +125,7 @@ function extractLeaves(
       writable: true,
     });
   }
-  return leaves;
+  return out;
 }
 
 function computeFingerprint(leaves: Record<string, LeafSchema>): string {
@@ -413,7 +430,7 @@ export class DriftDetector {
       }
     }
     for (const key of Object.keys(observedLeaves)) {
-      if (!(key in baseline.leaves)) {
+      if (!Object.hasOwn(baseline.leaves, key)) {
         addedPaths.push(observedLeaves[key]!);
       }
     }

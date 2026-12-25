@@ -21,7 +21,7 @@ Canonical detailed plan: [`docs/superpowers/plans/2026-12-25-airbag-v2-plan.md`]
 - [x] **Checkpoint C**
 
 ## Phase D — Nested Drift, Container Packaging & MCP Wedge PoC
-- [ ] **D1:** Recursive depth-2 nested object leaf flattening + end-to-end `move_path` healing
-- [ ] **D2:** Multi-stage non-root `Dockerfile`, `.dockerignore`, and `docker-compose.yml`
-- [ ] **D3:** `McpDriftGuard` PoC (`src/sdk/mcp-drift-guard.ts`) catching silent empty `{}` tool drift
-- [ ] **Checkpoint D (V2 Complete)**
+- [x] **D1:** Recursive depth-2 nested object leaf flattening + end-to-end `move_path` healing
+- [x] **D2:** Multi-stage non-root `Dockerfile`, `.dockerignore`, and `docker-compose.yml`
+- [x] **D3:** `McpDriftGuard` PoC (`src/sdk/mcp-drift-guard.ts`) catching silent empty `{}` tool drift
+- [x] **Checkpoint D (V2 Complete)**

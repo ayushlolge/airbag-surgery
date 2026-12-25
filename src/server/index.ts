@@ -876,13 +876,14 @@ const isDirectEntry =
 
 if (isDirectEntry) {
   const port = Number(process.env.PORT ?? 3100);
+  const host = process.env.HOST ?? '127.0.0.1';
   const vendorPort = Number(process.env.VENDOR_PORT ?? 4100);
   const cp = await createControlPlaneServer({
     vendorPort,
     persistencePath: resolve(ROOT_DIR, '.airbag-state/state-snapshot.json'),
   });
-  await cp.app.listen({ port, host: '127.0.0.1' });
-  console.log(`\n  Airbag + Surgery Control Plane running at http://127.0.0.1:${port}`);
+  await cp.app.listen({ port, host });
+  console.log(`\n  Airbag + Surgery Control Plane running at http://${host}:${port}`);
   console.log(`  Mock Partner Pay Vendor API running at    ${cp.vendor.url}`);
   console.log(`  Mode: 0 LLM calls in runtime hot path · Zero Docker required\n`);
 

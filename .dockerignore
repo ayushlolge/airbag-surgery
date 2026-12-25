@@ -1,0 +1,15 @@
+node_modules
+.git
+.github
+.airbag-state
+.airbag-worktrees
+coverage
+dist
+tests
+docs
+*.pdf
+*.mp4
+*.docx
+.env
+.env.*
+!.env.example
