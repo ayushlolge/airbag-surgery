@@ -266,7 +266,8 @@ export class SurgeryEngine {
   }): Promise<PullRequestRecord> {
     const { rule, v2Sample } = input;
     const prNumber = this.nextPrNumber++;
-    const branch = `airbag/surgery-pr1-${rule.rule_id}`;
+    const runNonce = Date.now().toString(36).slice(-4);
+    const branch = `airbag/surgery-pr1-${rule.rule_id}-${runNonce}`;
     const baseBranch = this.github?.baseBranch ?? 'main';
     const worktreeDir = join(this.worktreesRoot, `pr1-${Date.now().toString(36)}`);
     mkdirSync(this.worktreesRoot, { recursive: true });
@@ -513,14 +514,30 @@ export class SurgeryEngine {
   }): Promise<PullRequestRecord> {
     const { rule, drainDaysElapsed = rule.expires_after_zero_v1_days } = input;
     const prNumber = this.nextPrNumber++;
-    const branch = `airbag/surgery-pr2-delete-${rule.rule_id}`;
+    const runNonce = Date.now().toString(36).slice(-4);
+    const branch = `airbag/surgery-pr2-delete-${rule.rule_id}-${runNonce}`;
     const baseBranch = this.github?.baseBranch ?? 'main';
     const shimRelPath = `${this.shimRuleStorePath}/${rule.rule_id}.yaml`;
     const shimYaml = stringifyYaml(rule);
     const rollbackUntil = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
 
+    const title = `chore(airbag): retire temporary shim ${rule.rule_id} after ${drainDaysElapsed}d zero-v1 drain`;
+    const bodyMarkdown = [
+      `## Airbag + Surgery — PR #2 (Zero Tech Debt Shim Deletion)`,
+      ``,
+      `- Drain gate passed: **0% v1 traffic** for **${drainDaysElapsed} days**`,
+      `- Deletes tracked shim manifest: \`${shimRelPath}\``,
+      `- 14-day rollback snapshot retained until \`${rollbackUntil.slice(0, 10)}\``,
+      `- **Human merge required** (never auto-merged to \`main\`).`,
+    ].join('\n');
+
     // Generate authentic git deletion diff via temporary worktree if git HEAD exists
     let diff = '';
+    let mode: 'github' | 'local' = 'local';
+    let url = `#pr-${prNumber}`;
+    let actualNumber = prNumber;
+    let pushedToRemote = false;
+
     const worktreeDir = join(this.worktreesRoot, `pr2-${Date.now().toString(36)}`);
     mkdirSync(this.worktreesRoot, { recursive: true });
     const useWorktree = this.hasGitHead();
@@ -535,6 +552,33 @@ export class SurgeryEngine {
         runGit(worktreeDir, ['-c', 'user.name=Airbag Surgery Bot', '-c', 'user.email=airbag@local', 'commit', '-m', 'chore: snapshot tracked shim from PR #1']);
         runGit(worktreeDir, ['rm', shimRelPath]);
         diff = runGit(worktreeDir, ['diff', '--cached']);
+
+        if (this.github) {
+          try {
+            runGit(worktreeDir, ['-c', 'user.name=Airbag Surgery Bot', '-c', 'user.email=airbag@local', 'commit', '-m', title]);
+            runGit(worktreeDir, ['push', 'origin', `HEAD:${branch}`]);
+            pushedToRemote = true;
+            const octokit = new Octokit({ auth: this.github.token });
+            const pr = await octokit.pulls.create({
+              owner: this.github.owner,
+              repo: this.github.repo,
+              title,
+              head: branch,
+              base: baseBranch,
+              body: bodyMarkdown,
+            });
+            mode = 'github';
+            url = pr.data.html_url;
+            actualNumber = pr.data.number;
+          } catch (err) {
+            this.emit(
+              'WARN',
+              'drain',
+              `GitHub PR #2 creation failed (${err instanceof Error ? err.message : String(err)}); saved locally instead`
+            );
+            mode = 'local';
+          }
+        }
       } else {
         const deletedLines = shimYaml.trimEnd().split('\n').map((l) => `-${l}`).join('\n');
         diff = `diff --git a/${shimRelPath} b/${shimRelPath}\ndeleted file mode 100644\n--- a/${shimRelPath}\n+++ /dev/null\n@@ -1,${shimYaml.trimEnd().split('\n').length} +0,0 @@\n${deletedLines}\n`;
@@ -546,10 +590,12 @@ export class SurgeryEngine {
         } catch {
           safeRemoveUnderRoot(worktreeDir, this.worktreesRoot);
         }
-        try {
-          runGit(this.repoRoot, ['branch', '-D', branch]);
-        } catch {
-          // Ignore
+        if (!pushedToRemote) {
+          try {
+            runGit(this.repoRoot, ['branch', '-D', branch]);
+          } catch {
+            // Ignore
+          }
         }
       }
     }
@@ -561,25 +607,15 @@ export class SurgeryEngine {
       allowTestEdits: false,
     });
 
-    const title = `chore(airbag): retire temporary shim ${rule.rule_id} after ${drainDaysElapsed}d zero-v1 drain`;
-    const bodyMarkdown = [
-      `## Airbag + Surgery — PR #2 (Zero Tech Debt Shim Deletion)`,
-      ``,
-      `- Drain gate passed: **0% v1 traffic** for **${drainDaysElapsed} days**`,
-      `- Deletes tracked shim manifest: \`${shimRelPath}\``,
-      `- 14-day rollback snapshot retained until \`${rollbackUntil.slice(0, 10)}\``,
-      `- **Human merge required** (never auto-merged to \`main\`).`,
-    ].join('\n');
-
     const record: PullRequestRecord = {
       prId: `pr2_${rule.rule_id}`,
       phase: 'pr2_delete_shim',
-      number: prNumber,
+      number: actualNumber,
       title,
       branch,
       baseBranch,
-      url: `#pr-${prNumber}`,
-      mode: 'local',
+      url,
+      mode,
       status: 'open',
       bodyMarkdown,
       diff,

@@ -103,6 +103,10 @@ describe('AirbagProxy', () => {
     expect(parsed.user_phone).toBe('+1-555-0198');
     expect(parsed.customer_mobile).toBeUndefined();
 
+    // Reset traffic counters after initial cold shim-synthesis request so p99 measures steady-state hot-path overhead
+    // (per CONSTRAINTS.md: "0 LLM calls on next 100 reqs").
+    proxy.resetTrafficCounters();
+
     // 100 subsequent v1 requests with 0 LLM calls and low p99 overhead
     for (let i = 0; i < 100; i++) {
       const r = await proxy.forward({

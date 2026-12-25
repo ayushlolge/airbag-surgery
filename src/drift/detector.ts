@@ -125,13 +125,15 @@ function computeMad(values: number[], median: number): number {
   return computeMedian(absDevs);
 }
 
-function isNearPowerOf10(ratio: number): boolean {
+function isNearPowerOf10(ratio: number, tolerance = 0.05): boolean {
   const log = Math.log10(ratio);
   const nearest = Math.round(log);
   if (nearest === 0) return false;
   const target = 10 ** nearest;
-  return Math.abs(ratio - target) / target <= 0.15;
+  return Math.abs(ratio - target) / target <= tolerance;
 }
+
+const NON_MAGNITUDE_KEY_RE = /^(zip|zip_code|postal|postal_code|port|year|month|day|age)$|(_id|_seq|_code|_num|_number|_zip)$/i;
 
 function isTruthyErrorValue(val: unknown): boolean {
   if (val === null || val === undefined || val === false || val === 0 || val === '') return false;
@@ -446,8 +448,12 @@ export class DriftDetector {
                 : baseEpochUnit === 'epoch_us' ? 1e6
                   : 1e9;
           const impliedYearUnderBase = new Date((val / baseDiv) * 1000).getUTCFullYear();
+          // Critical: microsecond (16d) and nanosecond (19d) timestamps overflow JS Date (±8.64e15 ms),
+          // making getUTCFullYear() return NaN — treat non-finite years as definitively exitedEra!
           const exitedEra =
-            impliedYearUnderBase < cfg.epochYearRange[0] || impliedYearUnderBase > cfg.epochYearRange[1];
+            !Number.isFinite(impliedYearUnderBase) ||
+            impliedYearUnderBase < cfg.epochYearRange[0] ||
+            impliedYearUnderBase > cfg.epochYearRange[1];
 
           if (exitedEra && observedEpoch && observedEpoch.unit !== baseEpochUnit) {
             this.eventSeq++;
@@ -468,7 +474,7 @@ export class DriftDetector {
               semanticDetails: {
                 field: key,
                 observedValue: val,
-                impliedYearBefore: impliedYearUnderBase,
+                impliedYearBefore: Number.isFinite(impliedYearUnderBase) ? impliedYearUnderBase : undefined,
                 impliedYearAfter: observedEpoch.year,
                 sampleCount: baseline.sampleCount,
                 belowSampleFloor: false,
@@ -478,8 +484,8 @@ export class DriftDetector {
           }
         }
 
-        // 4b. Stratified Magnitude / Unit Scale shift (skip refunds/zeros <= 0)
-        if (val > 0) {
+        // 4b. Stratified Magnitude / Unit Scale shift (skip refunds/zeros <= 0 & categorical code/ID fields)
+        if (val > 0 && !NON_MAGNITUDE_KEY_RE.test(key)) {
           const statKey = `${endpointKey}|${key}|${stratum}`;
           const series = this.numericStats.get(statKey);
           if (series && series.values.length > 0) {
@@ -490,7 +496,8 @@ export class DriftDetector {
               const decBefore = series.nonIntegerCount / series.values.length;
               const decAfter = Number.isInteger(val) ? 0 : 1;
               const decimalDrop = decBefore > 0.4 && decAfter === 0;
-              const isScaleJump = ratio >= cfg.maxMedianRatio && (decimalDrop || isNearPowerOf10(ratio));
+              // Require either a decimal-to-integer drop (e.g. 49.99 -> 4999) OR a tight +/-5% power-of-10 match.
+              const isScaleJump = ratio >= cfg.maxMedianRatio && (decimalDrop || isNearPowerOf10(ratio, 0.05));
 
               if (isScaleJump && !belowFloor) {
                 this.eventSeq++;
