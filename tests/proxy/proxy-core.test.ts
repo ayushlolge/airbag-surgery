@@ -201,7 +201,7 @@ describe('AirbagProxy', () => {
     });
     const ssrfRes = await evilProxy.forward({ method: 'GET', path: '/latest/meta-data/', headers: {} });
     expect(ssrfRes.status).toBe(403);
-    expect(JSON.parse(ssrfRes.body).error.code).toBe('SSRF_BLOCKED');
+    expect((JSON.parse(ssrfRes.body) as { error: { code: string } }).error.code).toBe('SSRF_BLOCKED');
 
     const textProxy = new AirbagProxy({
       policy: { ...BASE_POLICY, upstream_allowlist: [vendor.url] },

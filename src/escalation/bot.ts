@@ -63,7 +63,9 @@ export class EscalationBot {
 
   private buildBody(drift: DriftEvent, reason: string, deadLetter?: DeadLetterRecord): string {
     const safeReason = escapeUntrustedMarkdown(reason);
-    const safeField = escapeUntrustedMarkdown(drift.semanticDetails?.field ?? drift.removedPaths.map((p) => p.path).join(', ') || 'payload');
+    const safeField = escapeUntrustedMarkdown(
+      drift.semanticDetails?.field ?? (drift.removedPaths.map((p) => p.path).join(', ') || 'payload')
+    );
     const safeSample = escapeUntrustedMarkdown(JSON.stringify(drift.sanitizedSample, null, 2));
     const lines = [
       `## Airbag Escalation — Do Not Auto-Heal`,

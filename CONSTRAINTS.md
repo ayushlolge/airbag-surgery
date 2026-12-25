@@ -38,7 +38,7 @@ Last reviewed: 2026-12-25 (initial pre-build contract)
 | Metric | Today | Direction |
 |---|---|---|
 | Test coverage (changed lines) | TBD at T10 | ≥ 80% target, must not fall |
-| Main UI JS bundle size (gzip) | TBD at T9 | must not grow > 15% without review |
+| Main UI JS bundle size (gzip) | 75.54 kB (CSS: 2.78 kB) | must not grow > 15% without review |
 | `demo-checkout/` baseline assertion count | 14 assertions (6 tests) | must not decrease in Surgery PR #1 |
 
 ## Time Budget
@@ -47,8 +47,9 @@ Last reviewed: 2026-12-25 (initial pre-build contract)
 - Task-end check (`npm run typecheck && npm test`): target ≤ 60 s (max tolerated: 90 s)
 - Full pre-ship check (adds `npm run build`, `npm run test:checkout`, `npm audit --omit=dev`): target ≤ 120 s
 
-## Exceptions
+## Exceptions (Security Audit Triage — Deferred Major Upgrades)
 
 | ID | Rule | Path | Reason | Owner | Expires |
 |---|---|---|---|---|---|
-| *(none)* | — | — | — | — | — |
+| E1 | `npm audit` high (`@fastify/static <=10.1.1`) | `src/server/index.ts` | Loopback-only (`127.0.0.1`) static SPA host with no directory listing or auth boundary; fix requires breaking `@fastify/static@11` upgrade | Local Demo | 2027-01-31 |
+| E2 | `npm audit` high (`zod <4.6.6`) | `src/policy/loader.ts`, `src/shim/dsl.ts` | Collection sizes bounded (max 20 DSL ops, local trusted YAML); fix requires breaking Zod v3→v4 migration | Local Demo | 2027-01-31 |

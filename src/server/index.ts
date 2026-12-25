@@ -1,0 +1,688 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import Fastify, { type FastifyInstance } from 'fastify';
+import fastifyStatic from '@fastify/static';
+import { z } from 'zod';
+import { DriftDetector } from '../drift/detector.js';
+import { EscalationBot, type EscalationIssue } from '../escalation/bot.js';
+import { loadPolicy } from '../policy/loader.js';
+import { PiiTokenizer } from '../policy/tokenizer.js';
+import type { AirbagPolicy } from '../policy/types.js';
+import { AirbagProxy } from '../proxy/proxy.js';
+import type { DeadLetterRecord, ProxyEvent, TrafficStats } from '../proxy/types.js';
+import type { CompiledShimRule } from '../shim/dsl.js';
+import { SurgeryEngine, type PullRequestRecord } from '../surgery/engine.js';
+import { createVendorServer, type VendorMode, type VendorServerHandle } from '../vendor/server.js';
+
+const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const ENDPOINT_KEY = 'POST /v1/charge';
+
+const VendorModeSchema = z.enum([
+  'v1',
+  'v2_structural',
+  'v2_semantic',
+  'v2_epoch_ms',
+  'v2_error_200',
+  'v2_ambiguous',
+  'v1_jpy',
+]);
+
+function loadDotEnvIfPresent(envPath: string): void {
+  if (!existsSync(envPath)) return;
+  const content = readFileSync(envPath, 'utf8');
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    const val = line.slice(eq + 1).trim();
+    if (key && !process.env[key] && val) {
+      process.env[key] = val;
+    }
+  }
+}
+
+function makeSeedSamples(): Array<Record<string, unknown>> {
+  const usd = Array.from({ length: 50 }, (_, i) => ({
+    charge_id: `ch_seed_u${i}`,
+    status: 'paid',
+    amount: Number((49.99 + (i % 3) * 0.01 - 0.01).toFixed(2)),
+    currency: 'USD',
+    user_phone: '+1-555-0198',
+    created_at: 1735130000 + i,
+    ledger_seq: '9007199254740993',
+  }));
+  const jpy = Array.from({ length: 50 }, (_, i) => ({
+    charge_id: `ch_seed_j${i}`,
+    status: 'paid',
+    amount: 7500 + (i % 5) * 100,
+    currency: 'JPY',
+    user_phone: '+1-555-0198',
+    created_at: 1735130000 + i,
+    ledger_seq: '9007199254740993',
+  }));
+  return [...usd, ...jpy];
+}
+
+export interface ProofChecklist {
+  noOpenApiRequired: boolean;
+  sixOpDslActive: boolean;
+  transformHeaderEmitted: boolean;
+  semantic100xBlocked: boolean;
+  noRetryHeaderSent: boolean;
+  deduplicatedIssueCreated: boolean;
+  pr1TscAndAntiGamingPassed: boolean;
+  pr2ShimDeleted: boolean;
+}
+
+export interface ControlPlaneSnapshot {
+  act: 'ACT_0_BASELINE' | 'ACT_1_SHIM_ACTIVE' | 'ACT_2_SEMANTIC_BLOCKED' | 'ACT_3_PR1_OPEN' | 'ACT_3_PR2_OPEN' | 'ACT_3_SHIM_RETIRED';
+  vendorMode: VendorMode;
+  githubConnected: boolean;
+  openaiConnected: boolean;
+  policySummary: {
+    defaultAction: string;
+    safeToAutoShim: string[];
+    criticalNeverAutoHeal: string[];
+    knownRouteAliases: string[];
+    capabilityHeader: string;
+    zeroV1DaysBeforePr2: number;
+  };
+  trafficStats: TrafficStats;
+  drainState: {
+    v1Count: number;
+    v2Count: number;
+    drainDays: number;
+    eligibleForPr2: boolean;
+    v1Percent: number;
+    v2Percent: number;
+    reason: string;
+  };
+  baselineCohort: unknown;
+  cohorts: unknown[];
+  activeRules: CompiledShimRule[];
+  retiredRules: Array<{ rule: CompiledShimRule; retiredAt: string; rollbackUntil: string }>;
+  issues: EscalationIssue[];
+  deadLetters: DeadLetterRecord[];
+  pullRequests: PullRequestRecord[];
+  events: ProxyEvent[];
+  lastResponse: {
+    status: number;
+    callerVersion: 'v1' | 'v2';
+    shimmed: boolean;
+    blocked: boolean;
+    ruleId: string | null;
+    overheadMs: number;
+    headers: Record<string, string>;
+    body: unknown;
+  } | null;
+  proofChecklist: ProofChecklist;
+}
+
+export interface ControlPlaneHandle {
+  app: FastifyInstance;
+  vendor: VendorServerHandle;
+  proxy: AirbagProxy;
+  detector: DriftDetector;
+  escalationBot: EscalationBot;
+  surgery: SurgeryEngine;
+  url: string;
+  close(): Promise<void>;
+}
+
+export async function createControlPlaneServer(options?: {
+  vendorPort?: number;
+  staticDistDir?: string;
+}): Promise<ControlPlaneHandle> {
+  loadDotEnvIfPresent(resolve(ROOT_DIR, '.env'));
+
+  const vendor = createVendorServer();
+  await vendor.app.listen({ port: options?.vendorPort ?? 0, host: '127.0.0.1' });
+  const vAddr = vendor.app.server.address();
+  if (typeof vAddr === 'object' && vAddr) {
+    vendor.url = `http://127.0.0.1:${vAddr.port}`;
+  }
+
+  const basePolicy: AirbagPolicy = loadPolicy(resolve(ROOT_DIR, 'airbag.policy.yaml'));
+  const policy: AirbagPolicy = {
+    ...basePolicy,
+    upstream_allowlist: [...new Set([...basePolicy.upstream_allowlist, vendor.url])],
+  };
+
+  const epPolicy = policy.endpoints[ENDPOINT_KEY]!;
+  const detector = new DriftDetector({
+    minSemanticSampleFloor: 50,
+    endpointConfigs: {
+      [ENDPOINT_KEY]: {
+        stratifyBy: epPolicy.stratify_by,
+        maxMedianRatio: epPolicy.semantic_invariants.amount?.max_median_ratio ?? 5.0,
+        epochYearRange: epPolicy.semantic_invariants.created_at?.epoch_year_range ?? [2020, 2035],
+      },
+    },
+  });
+  detector.seedBaseline(ENDPOINT_KEY, makeSeedSamples(), 200);
+
+  const githubCfg =
+    process.env.GITHUB_TOKEN && process.env.GITHUB_OWNER && process.env.GITHUB_REPO
+      ? {
+          token: process.env.GITHUB_TOKEN,
+          owner: process.env.GITHUB_OWNER,
+          repo: process.env.GITHUB_REPO,
+          baseBranch: process.env.GITHUB_BASE_BRANCH ?? 'main',
+        }
+      : undefined;
+
+  const openaiCfg = process.env.OPENAI_API_KEY
+    ? { apiKey: process.env.OPENAI_API_KEY, model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini' }
+    : undefined;
+
+  const events: ProxyEvent[] = [];
+  const sseClients = new Set<{ raw: NodeJS.WritableStream }>();
+
+  const pushEvent = (event: ProxyEvent) => {
+    events.push(event);
+    if (events.length > 150) events.shift();
+    const payload = `event: log\ndata: ${JSON.stringify(event)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.raw.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  const escalationBot = new EscalationBot({
+    github: githubCfg
+      ? { token: githubCfg.token, owner: githubCfg.owner, repo: githubCfg.repo }
+      : undefined,
+  });
+
+  let lastResponse: ControlPlaneSnapshot['lastResponse'] = null;
+  let seenTransformHeader = false;
+  let seenSemantic100x = false;
+  let seenNoRetry = false;
+  let drainV1Count = 0;
+  let drainV2Count = 0;
+  let drainDays = 0;
+
+  const proxy = new AirbagProxy({
+    policy,
+    upstreamBaseUrl: vendor.url,
+    detector,
+    tokenizer: new PiiTokenizer('airbag-demo-session'),
+    allowLoopbackFromAllowlist: true,
+    onEvent: pushEvent,
+    onEscalation: async (drift, reason, deadLetter) => {
+      const { issue, deduplicated } = await escalationBot.escalate({ drift, reason, deadLetter });
+      pushEvent({
+        id: `esc_${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString(),
+        level: 'BLOCK',
+        stage: 'escalation',
+        message: deduplicated
+          ? `Deduplicated Issue #${issue.number} (occurrences=${issue.occurrences}) — no alert storm`
+          : `Opened ${issue.mode === 'github' ? 'GitHub' : 'local'} Issue #${issue.number}: ${issue.title}`,
+        metadata: { issueId: issue.issueId, url: issue.url, deduplicated },
+      });
+    },
+  });
+
+  const surgery = new SurgeryEngine({
+    repoRoot: ROOT_DIR,
+    checkoutDir: 'demo-checkout',
+    openai: openaiCfg,
+    github: githubCfg,
+    onEvent: pushEvent,
+  });
+
+  const buildSnapshot = (): ControlPlaneSnapshot => {
+    const activeRules = proxy.getAllRules();
+    const retiredRules = proxy.getRetiredRules();
+    const issues = escalationBot.listIssues();
+    const prs = surgery.listPullRequests();
+    const pr1 = prs.find((p) => p.phase === 'pr1_migrate');
+    const pr2 = prs.find((p) => p.phase === 'pr2_delete_shim');
+
+    let act: ControlPlaneSnapshot['act'] = 'ACT_0_BASELINE';
+    if (retiredRules.length > 0) act = 'ACT_3_SHIM_RETIRED';
+    else if (pr2) act = 'ACT_3_PR2_OPEN';
+    else if (pr1) act = 'ACT_3_PR1_OPEN';
+    else if (seenSemantic100x || lastResponse?.blocked) act = 'ACT_2_SEMANTIC_BLOCKED';
+    else if (activeRules.length > 0) act = 'ACT_1_SHIM_ACTIVE';
+
+    const refRule = activeRules[0] ?? retiredRules[0]?.rule;
+    const drainCheck = refRule
+      ? surgery.simulateDrainCheck({
+          rule: refRule,
+          v1RequestsSincePr1: drainV1Count,
+          v2RequestsSincePr1: drainV2Count,
+          drainDaysElapsed: drainDays,
+          requiredDrainDays: epPolicy.drain_gate.zero_v1_days_before_pr2,
+        })
+      : {
+          eligibleForPr2: false,
+          v1Percent: 100,
+          v2Percent: 0,
+          reason: 'Open Surgery PR #1 first to begin dual-mode drain tracking.',
+        };
+
+    return {
+      act,
+      vendorMode: vendor.getMode(),
+      githubConnected: Boolean(githubCfg),
+      openaiConnected: Boolean(openaiCfg),
+      policySummary: {
+        defaultAction: policy.default_action,
+        safeToAutoShim: epPolicy.safe_to_auto_shim,
+        criticalNeverAutoHeal: epPolicy.critical_never_auto_heal,
+        knownRouteAliases: epPolicy.known_route_aliases,
+        capabilityHeader: epPolicy.drain_gate.capability_header,
+        zeroV1DaysBeforePr2: epPolicy.drain_gate.zero_v1_days_before_pr2,
+      },
+      trafficStats: proxy.getTrafficStats(),
+      drainState: {
+        v1Count: drainV1Count,
+        v2Count: drainV2Count,
+        drainDays,
+        ...drainCheck,
+      },
+      baselineCohort: detector.getBaselineCohort(ENDPOINT_KEY),
+      cohorts: detector.getCohorts(ENDPOINT_KEY),
+      activeRules,
+      retiredRules,
+      issues,
+      deadLetters: proxy.getDeadLetters(),
+      pullRequests: prs,
+      events: [...events].slice(-80),
+      lastResponse,
+      proofChecklist: {
+        noOpenApiRequired: true,
+        sixOpDslActive: activeRules.length > 0 || retiredRules.length > 0,
+        transformHeaderEmitted: seenTransformHeader,
+        semantic100xBlocked: seenSemantic100x,
+        noRetryHeaderSent: seenNoRetry,
+        deduplicatedIssueCreated: issues.length > 0,
+        pr1TscAndAntiGamingPassed: Boolean(pr1?.checks.typecheckPassed && pr1?.checks.antiGamingPassed),
+        pr2ShimDeleted: Boolean(pr2 && retiredRules.length > 0),
+      },
+    };
+  };
+
+  const broadcastState = () => {
+    const payload = `event: state\ndata: ${JSON.stringify(buildSnapshot())}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.raw.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  const app = Fastify({ logger: false });
+
+  // Security headers on every response
+  app.addHook('onSend', async (_req, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+  });
+
+  app.get('/api/health', async () => ({
+    ok: true,
+    vendorMode: vendor.getMode(),
+    llmCallsInHotPath: 0,
+  }));
+
+  app.get('/api/state', async () => buildSnapshot());
+
+  app.get('/api/events', async (req, reply) => {
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    const client = { raw: reply.raw };
+    sseClients.add(client);
+    reply.raw.write(`event: state\ndata: ${JSON.stringify(buildSnapshot())}\n\n`);
+
+    const heartbeat = setInterval(() => {
+      try {
+        reply.raw.write(`: ping\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(client);
+      }
+    }, 15000);
+
+    req.raw.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(client);
+    });
+    return reply;
+  });
+
+  const PaySchema = z.object({
+    amount: z.number().positive().finite().default(49.99),
+    currency: z.enum(['USD', 'EUR', 'GBP', 'JPY']).default('USD'),
+    phone: z.string().min(4).max(32).default('+1-555-0198'),
+    callerVersion: z.enum(['v1', 'v2']).default('v1'),
+    idempotencyKey: z.string().min(1).optional(),
+  });
+
+  let paySeq = 0;
+  app.post('/api/checkout/pay', async (req, reply) => {
+    const parsed = PaySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(422).send({
+        error: { code: 'VALIDATION_ERROR', message: 'Invalid checkout request', details: parsed.error.flatten() },
+      });
+    }
+    paySeq++;
+    const { amount, currency, phone, callerVersion, idempotencyKey } = parsed.data;
+    const reqHeaders: Record<string, string> = {
+      'content-type': 'application/json',
+      'idempotency-key': idempotencyKey ?? `idem_demo_${paySeq}_${Date.now().toString(36)}`,
+    };
+    const path = callerVersion === 'v2' ? '/v2/payments/charge' : '/v1/charge';
+    if (callerVersion === 'v2') {
+      reqHeaders[epPolicy.drain_gate.capability_header] = 'v2';
+    }
+
+    const res = await proxy.forward({
+      method: 'POST',
+      path,
+      headers: reqHeaders,
+      body: JSON.stringify({ amount, currency, user_phone: phone }),
+    });
+
+    if (res.headers['x-airbag-transform-id']) seenTransformHeader = true;
+    if (res.headers['x-airbag-no-retry'] === 'true') seenNoRetry = true;
+    if (res.blocked && res.driftEvents.some((e) => e.kind === 'semantic_magnitude')) {
+      seenSemantic100x = true;
+    }
+
+    let parsedBody: unknown = res.body;
+    try {
+      parsedBody = JSON.parse(res.body);
+    } catch {
+      // keep raw
+    }
+
+    if (surgery.listPullRequests().some((p) => p.phase === 'pr1_migrate')) {
+      if (callerVersion === 'v2') drainV2Count++;
+      else drainV1Count++;
+    }
+
+    lastResponse = {
+      status: res.status,
+      callerVersion: res.callerVersion,
+      shimmed: res.shimmed,
+      blocked: res.blocked,
+      ruleId: res.ruleId,
+      overheadMs: res.overheadMs,
+      headers: res.headers,
+      body: parsedBody,
+    };
+
+    broadcastState();
+    return reply.code(res.status).send({
+      ok: res.status >= 200 && res.status < 300,
+      ...lastResponse,
+    });
+  });
+
+  app.post('/api/traffic/burst', async (req, reply) => {
+    const parsed = z
+      .object({
+        count: z.number().int().min(1).max(50).default(10),
+        currency: z.enum(['USD', 'JPY']).default('USD'),
+        callerVersion: z.enum(['v1', 'v2']).default('v1'),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'Invalid burst request' } });
+    }
+
+    let succeeded = 0;
+    let shimmed = 0;
+    let blocked = 0;
+    const amount = parsed.data.currency === 'JPY' ? 7500 : 49.99;
+
+    for (let i = 0; i < parsed.data.count; i++) {
+      paySeq++;
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        'idempotency-key': `idem_burst_${paySeq}_${i}`,
+      };
+      if (parsed.data.callerVersion === 'v2') {
+        headers[epPolicy.drain_gate.capability_header] = 'v2';
+      }
+      const r = await proxy.forward({
+        method: 'POST',
+        path: parsed.data.callerVersion === 'v2' ? '/v2/payments/charge' : '/v1/charge',
+        headers,
+        body: JSON.stringify({ amount, currency: parsed.data.currency, user_phone: '+1-555-0198' }),
+      });
+      if (r.status >= 200 && r.status < 300) succeeded++;
+      if (r.shimmed) {
+        shimmed++;
+        seenTransformHeader = true;
+      }
+      if (r.blocked) blocked++;
+      if (surgery.listPullRequests().some((p) => p.phase === 'pr1_migrate')) {
+        if (parsed.data.callerVersion === 'v2') drainV2Count++;
+        else drainV1Count++;
+      }
+    }
+
+    broadcastState();
+    return { sent: parsed.data.count, succeeded, shimmed, blocked, llmCallsUsed: 0 };
+  });
+
+  app.post('/api/vendor/mode', async (req, reply) => {
+    const parsed = z.object({ mode: VendorModeSchema }).safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(422).send({
+        error: { code: 'VALIDATION_ERROR', message: 'Unknown vendor mode', details: parsed.error.flatten() },
+      });
+    }
+    const previousMode = vendor.getMode();
+    vendor.setMode(parsed.data.mode);
+
+    // Switching back to pre-route-move modes clears active route rewrite so baseline works without reset.
+    if (parsed.data.mode === 'v1' || parsed.data.mode === 'v1_jpy') {
+      proxy.clearRouteRewriteForReset();
+    }
+
+    pushEvent({
+      id: `mode_${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      level: parsed.data.mode === 'v1' || parsed.data.mode === 'v1_jpy' ? 'INFO' : 'WARN',
+      stage: 'proxy',
+      message: `Vendor switched: ${previousMode} -> ${parsed.data.mode}`,
+    });
+    broadcastState();
+    return { mode: parsed.data.mode, previousMode };
+  });
+
+  app.post('/api/surgery/pr1', async (_req, reply) => {
+    const rule = proxy.getActiveRule(ENDPOINT_KEY);
+    if (!rule) {
+      return reply.code(409).send({
+        error: {
+          code: 'NO_ACTIVE_SHIM',
+          message: 'No compiled structural shim available yet. Trigger Act 1 (v2_structural) first.',
+        },
+      });
+    }
+    const verifiedSamples = proxy.getVerifiedV2Samples(ENDPOINT_KEY);
+    const v2Sample = verifiedSamples[verifiedSamples.length - 1];
+    if (!v2Sample) {
+      return reply.code(409).send({
+        error: { code: 'NO_VERIFIED_V2_SAMPLE', message: 'No verified v2 sample captured yet.' },
+      });
+    }
+
+    try {
+      const pr1 = await surgery.runPr1Migration({ rule, v2Sample });
+      drainV1Count = Math.max(drainV1Count, 12);
+      drainV2Count = Math.max(drainV2Count, 18);
+      drainDays = 0;
+      broadcastState();
+      return pr1;
+    } catch (err) {
+      return reply.code(500).send({
+        error: {
+          code: 'SURGERY_FAILED',
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
+    }
+  });
+
+  app.post('/api/surgery/drain', async (req, reply) => {
+    const parsed = z
+      .object({
+        v1Count: z.number().int().min(0).default(0),
+        v2Count: z.number().int().min(0).default(240),
+        drainDays: z.number().int().min(0).default(14),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'Invalid drain params' } });
+    }
+
+    const pr1 = surgery.listPullRequests().find((p) => p.phase === 'pr1_migrate');
+    const rule = proxy.getActiveRule(ENDPOINT_KEY) ?? proxy.getRetiredRules()[0]?.rule;
+    if (!pr1 || !rule) {
+      return reply.code(409).send({
+        error: { code: 'PR1_REQUIRED', message: 'Run Surgery PR #1 before simulating drain window.' },
+      });
+    }
+
+    drainV1Count = parsed.data.v1Count;
+    drainV2Count = parsed.data.v2Count;
+    drainDays = parsed.data.drainDays;
+
+    const drainCheck = surgery.simulateDrainCheck({
+      rule,
+      v1RequestsSincePr1: drainV1Count,
+      v2RequestsSincePr1: drainV2Count,
+      drainDaysElapsed: drainDays,
+      requiredDrainDays: epPolicy.drain_gate.zero_v1_days_before_pr2,
+    });
+
+    let pr2: PullRequestRecord | undefined;
+    if (drainCheck.eligibleForPr2 && !surgery.listPullRequests().some((p) => p.phase === 'pr2_delete_shim')) {
+      pr2 = await surgery.runPr2DeleteShim({ rule, pr1, drainDaysElapsed: drainDays });
+      proxy.markRulePendingRetirement(ENDPOINT_KEY);
+    }
+
+    broadcastState();
+    return { drainCheck, pr2 };
+  });
+
+  app.post('/api/surgery/pr2/merge', async (req, reply) => {
+    const parsed = z.object({ prId: z.string().min(1) }).safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'prId required' } });
+    }
+    const merged = surgery.markPrMerged(parsed.data.prId);
+    if (!merged) {
+      return reply.code(404).send({ error: { code: 'PR_NOT_FOUND', message: 'Pull request not found' } });
+    }
+    const retired = proxy.retireRule(ENDPOINT_KEY);
+    broadcastState();
+    return {
+      merged: true,
+      retiredRuleId: retired?.rule_id ?? null,
+      rollbackUntil: merged.rollbackUntil ?? null,
+    };
+  });
+
+  app.post('/api/demo/reset', async () => {
+    vendor.reset();
+    detector.reset();
+    detector.seedBaseline(ENDPOINT_KEY, makeSeedSamples(), 200);
+    proxy.resetAll();
+    escalationBot.reset();
+    surgery.reset();
+    events.length = 0;
+    lastResponse = null;
+    seenTransformHeader = false;
+    seenSemantic100x = false;
+    seenNoRetry = false;
+    drainV1Count = 0;
+    drainV2Count = 0;
+    drainDays = 0;
+    pushEvent({
+      id: `reset_${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      level: 'INFO',
+      stage: 'proxy',
+      message: 'Demo reset to Act 0 — 50 USD + 50 JPY healthy baseline seeded (no OpenAPI spec)',
+    });
+    const snap = buildSnapshot();
+    broadcastState();
+    return snap;
+  });
+
+  // Serve built React UI if present
+  const distDir = options?.staticDistDir ?? resolve(ROOT_DIR, 'dist/web');
+  if (existsSync(distDir)) {
+    await app.register(fastifyStatic, { root: distDir, prefix: '/' });
+    app.setNotFoundHandler((_req, reply) => {
+      return reply.sendFile('index.html');
+    });
+  }
+
+  pushEvent({
+    id: 'init_1',
+    timestamp: new Date().toISOString(),
+    level: 'INFO',
+    stage: 'detector',
+    message: 'Baseline cohort v1 frozen (N=50 USD + N=50 JPY) — zero OpenAPI spec required',
+  });
+
+  const handle: ControlPlaneHandle = {
+    app,
+    vendor,
+    proxy,
+    detector,
+    escalationBot,
+    surgery,
+    url: 'http://127.0.0.1:3100',
+    close: async () => {
+      sseClients.clear();
+      await app.close();
+      await vendor.close();
+    },
+  };
+
+  return handle;
+}
+
+const isDirectEntry =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isDirectEntry) {
+  const port = Number(process.env.PORT ?? 3100);
+  const vendorPort = Number(process.env.VENDOR_PORT ?? 4100);
+  const cp = await createControlPlaneServer({ vendorPort });
+  await cp.app.listen({ port, host: '127.0.0.1' });
+  console.log(`\n  Airbag + Surgery Control Plane running at http://127.0.0.1:${port}`);
+  console.log(`  Mock Partner Pay Vendor API running at    ${cp.vendor.url}`);
+  console.log(`  Mode: 0 LLM calls in runtime hot path · Zero Docker required\n`);
+
+  const shutdown = async () => {
+    await cp.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
