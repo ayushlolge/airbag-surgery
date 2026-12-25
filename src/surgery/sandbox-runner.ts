@@ -53,13 +53,15 @@ export interface SandboxReplayInput {
  */
 export function runContractReplayInSandbox(input: SandboxReplayInput): { passed: boolean; output: string } {
   const tsxCli = resolve(input.repoRoot, 'node_modules/tsx/dist/cli.mjs');
-  const workerPath = resolve(dirname(fileURLToPath(import.meta.url)), 'sandbox-worker.ts');
+  const here = dirname(fileURLToPath(import.meta.url));
+  const workerTs = resolve(here, 'sandbox-worker.ts');
+  const workerPath = existsSync(workerTs) ? workerTs : resolve(here, 'sandbox-worker.js');
   const childEnv = buildSanitizedChildEnv(input.env ?? process.env);
   const nonce = `ab_${randomBytes(12).toString('hex')}`;
   const prefix = `${nonce}:`;
 
   try {
-    const stdout = execFileSync(process.execPath, [tsxCli, workerPath], {
+    const stdout = execFileSync(process.execPath, ['--max-old-space-size=192', tsxCli, workerPath], {
       cwd: input.repoRoot,
       env: childEnv,
       input: JSON.stringify({

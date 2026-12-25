@@ -6,9 +6,20 @@ async function postJson<T>(url: string, body: unknown = {}, allow422 = false): P
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const data = (await res.json()) as T & { error?: { message?: string } };
+  const text = await res.text();
+  let data: (T & { error?: { message?: string } }) | null = null;
+  if (text) {
+    try {
+      data = JSON.parse(text) as T & { error?: { message?: string } };
+    } catch {
+      data = null;
+    }
+  }
   if (!res.ok && !(allow422 && res.status === 422)) {
-    throw new Error(data.error?.message ?? `Request failed (${res.status})`);
+    throw new Error(data?.error?.message ?? `Request failed (HTTP ${res.status})`);
+  }
+  if (data === null) {
+    throw new Error(`Empty response from server (HTTP ${res.status})`);
   }
   return data;
 }
@@ -16,6 +27,7 @@ async function postJson<T>(url: string, body: unknown = {}, allow422 = false): P
 export const api = {
   getState: async (): Promise<ControlPlaneSnapshot> => {
     const res = await fetch('/api/state');
+    if (!res.ok) throw new Error(`State fetch failed (HTTP ${res.status})`);
     return (await res.json()) as ControlPlaneSnapshot;
   },
   pay: (opts: { amount?: number; currency?: 'USD' | 'JPY'; callerVersion?: 'v1' | 'v2' }) =>

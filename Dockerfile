@@ -1,17 +1,17 @@
-# Stage 1: Build UI and typecheck
+# Stage 1: Build UI, compile server/CLI JS, and typecheck
 FROM node:22-slim AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY tsconfig.json vite.config.ts airbag.policy.yaml ./
+COPY tsconfig.json tsconfig.build.json vite.config.ts airbag.policy.yaml ./
 COPY src ./src
 COPY web ./web
 COPY demo-checkout ./demo-checkout
-RUN npm run build
+RUN npm run build && npm run build:cli
 
-# Stage 2: Non-root runtime image with git so Act 3 Surgery PR #1/#2 work live inside hosted demos
+# Stage 2: Non-root runtime image with git + compiled JS server (low RAM for 512 MB free tier)
 FROM node:22-slim AS runtime
 WORKDIR /app
 
@@ -47,4 +47,4 @@ EXPOSE 3100
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "const p=process.env.PORT||3100;fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["node", "node_modules/tsx/dist/cli.mjs", "src/server/index.ts"]
+CMD ["node", "--max-old-space-size=220", "dist/cli/server/index.js"]

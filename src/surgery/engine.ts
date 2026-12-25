@@ -106,12 +106,12 @@ function runTscCheck(repoRoot: string, tsconfigPath: string): { passed: boolean;
   const bundledTsc = resolve(dirname(fileURLToPath(import.meta.url)), '../../node_modules/typescript/bin/tsc');
   const tscEntry = existsSync(localTsc) ? localTsc : bundledTsc;
   try {
-    execFileSync(process.execPath, [tscEntry, '-p', tsconfigPath, '--noEmit'], {
+    execFileSync(process.execPath, ['--max-old-space-size=192', tscEntry, '-p', tsconfigPath, '--noEmit'], {
       cwd: repoRoot,
       env: buildSanitizedChildEnv(process.env),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 25000,
+      timeout: 45000,
     });
     return { passed: true, output: 'tsc --noEmit exited 0 (0 errors)' };
   } catch (err) {

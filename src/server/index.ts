@@ -21,7 +21,11 @@ import type { CompiledShimRule } from '../shim/dsl.js';
 import { SurgeryEngine, type PullRequestRecord } from '../surgery/engine.js';
 import { createVendorServer, type VendorMode, type VendorServerHandle } from '../vendor/server.js';
 
-const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const HERE = dirname(fileURLToPath(import.meta.url));
+// Support both `tsx src/server/index.ts` (2 levels down) and compiled `node dist/cli/server/index.js` (3 levels down).
+const ROOT_DIR = existsSync(resolve(HERE, '../../airbag.policy.yaml'))
+  ? resolve(HERE, '../..')
+  : resolve(HERE, '../../..');
 const ENDPOINT_KEY = 'POST /v1/charge';
 
 const VendorModeSchema = z.enum([
