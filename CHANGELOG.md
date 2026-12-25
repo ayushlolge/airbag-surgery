@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased — Stage 3 Enterprise Ops, Stage 2 Generic AST Surgery & Stage 1 Pilot Readiness
+## [2.0.0] — 2026-12-25
+- Added MIT `LICENSE`, bumped package version to `2.0.0`, and added `docs/PILOT-SETUP.md`.
+- Hardened Stages 1–3 with independent 5-axis code-review fixes and live `1280×800` browser QA (`7ea0b79`).
 - Added append-only SHA-256 hash-chained `AuditLog` (`src/persistence/audit-log.ts`) with live `verifyChain()` exposed at `GET /api/audit`.
 - Added bounded `SlidingWindowRateLimiter` (`src/security/rate-limiter.ts`) protecting admin and policy mutation routes with `Retry-After`.
 - Added raw-body HMAC-SHA256 GitHub App webhook receiver (`src/github/webhook-receiver.ts`, `POST /webhooks/github`) retiring PR #2 shims only after verified human merge.

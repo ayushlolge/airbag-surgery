@@ -1,6 +1,7 @@
 {
   "name": "airbag-surgery",
-  "version": "1.0.0",
+  "version": "2.0.0",
+  "license": "MIT",
   "description": "Zero-downtime runtime API drift absorption via deterministic non-LLM shims paired with two-phase, compiler-verified Surgery PRs.",
   "type": "module",
   "bin": {
