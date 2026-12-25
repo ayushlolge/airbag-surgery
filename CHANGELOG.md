@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased — Stage 1 Pilot Readiness
+## Unreleased — Stage 2 Generic AST Surgery & Stage 1 Pilot Readiness
+- Added native TypeScript Compiler API AST migration planner (`src/surgery/ast-migrator.ts`, zero new deps) supporting property signatures, typed property accesses, destructured bindings, object literal contextual assignments, and route literal updates while flagging `any`/`unknown` boundaries for human review.
+- Integrated `migrationStrategy: 'auto' | 'ast' | 'demo'` into `SurgeryEngine`, bundled `typescript/bin/tsc` fallback in `runTscCheck`, and dynamic assertion counting in PR #2 (`tests/e2e/stage2-generic-surgery.test.ts`).
 - Added structured JSON logger (`src/observability/logger.ts`) with `x-request-id` correlation IDs, entry-point attribution, and secret redaction.
 - Added Prometheus latency histogram (`airbag_proxy_overhead_ms_bucket`) and alert runbooks (`docs/runbooks/airbag-alerts.md`).
 - Separated shadow-mode compiled rules into `stagedShadowRules` with explicit promotion (`promoteShadowRule`, `POST /api/shadow/promote`, `POST /_airbag/shadow/promote`).
