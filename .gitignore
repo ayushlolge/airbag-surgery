@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.airbag-state/
+.airbag-worktrees/
+.env
+*.log
+*.pdf
+*.mp4

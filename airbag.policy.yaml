@@ -1,0 +1,34 @@
+# airbag.policy.yaml — checked into consumer repo; default action for unlisted fields = ESCALATE
+version: 1
+default_action: escalate_issue # fail-safe default: never guess unknown fields
+upstream_allowlist: # SSRF protection: route rewrites pinned strictly here
+  - "http://127.0.0.1:4100"
+  - "http://localhost:4100"
+endpoints:
+  "POST /v1/charge":
+    kind: mutation # disables auto-retry & live POST replay
+    idempotency_header: "Idempotency-Key"
+    stratify_by:
+      - "currency" # prevents USD vs JPY 100x false positives
+    known_route_aliases:
+      - "/v2/payments/charge"
+    safe_to_auto_shim: # ONLY these paths may receive automatic Airbag shims
+      - "user_phone" # display/contact string
+      - "customer_note"
+      - "envelope_unwrap:data" # structural container wrap only
+    critical_never_auto_heal: # explicit immutable invariants (financial + authz)
+      - "amount"
+      - "price"
+      - "currency"
+      - "status"
+      - "tenant_id"
+      - "role"
+    semantic_invariants:
+      amount:
+        max_median_ratio: 5.0
+        require_decimal_consistency: true
+      created_at:
+        epoch_year_range: [2020, 2035]
+    drain_gate:
+      capability_header: "X-Airbag-Schema-Version"
+      zero_v1_days_before_pr2: 14
