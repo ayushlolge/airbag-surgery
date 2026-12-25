@@ -17,11 +17,9 @@ export function SurgeryView({ snapshot, busy, onRunPr1, onRunDrain, onMergePr2 }
   const retired = snapshot.retiredRules.length > 0;
   const { drainState } = snapshot;
 
-  // Automatically reveal PR #2 when it opens so the user immediately sees the deletion diff.
+  // Automatically reveal PR #2 when opened; reset to PR #1 when demo resets.
   useEffect(() => {
-    if (pr2) {
-      setSelectedPhase('pr2_delete_shim');
-    }
+    setSelectedPhase(pr2 ? 'pr2_delete_shim' : 'pr1_migrate');
   }, [Boolean(pr2)]);
 
   return (
@@ -102,9 +100,11 @@ export function SurgeryView({ snapshot, busy, onRunPr1, onRunDrain, onMergePr2 }
       <section className="card">
         <div className="card-header">
           <span className="card-title">Compiler-Verified Pull Requests</span>
-          <div className="tab-bar">
+          <div className="tab-bar" role="tablist" aria-label="Pull request phase">
             <button
               type="button"
+              role="tab"
+              aria-selected={selectedPhase === 'pr1_migrate'}
               className={`tab-btn ${selectedPhase === 'pr1_migrate' ? 'active' : ''}`}
               onClick={() => setSelectedPhase('pr1_migrate')}
               disabled={!pr1}
@@ -113,6 +113,8 @@ export function SurgeryView({ snapshot, busy, onRunPr1, onRunDrain, onMergePr2 }
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={selectedPhase === 'pr2_delete_shim'}
               className={`tab-btn ${selectedPhase === 'pr2_delete_shim' ? 'active' : ''}`}
               onClick={() => setSelectedPhase('pr2_delete_shim')}
               disabled={!pr2}
@@ -155,7 +157,7 @@ export function SurgeryView({ snapshot, busy, onRunPr1, onRunDrain, onMergePr2 }
               </span>
             </div>
 
-            <div className="mono" style={{ fontSize: 11, color: '#cbd5e1' }}>
+            <div className="mono" style={{ fontSize: 11, color: '#cbd5e1', overflowWrap: 'anywhere' }}>
               {activePr.checks.v2ContractOutput}
             </div>
 

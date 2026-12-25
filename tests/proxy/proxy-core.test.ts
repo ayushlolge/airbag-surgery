@@ -250,7 +250,11 @@ describe('AirbagProxy', () => {
         }),
     });
     const bigRes = await bigProxy.forward({ method: 'GET', path: '/huge', headers: {} });
+    expect(bigRes.status).toBe(413);
+    expect(bigRes.blocked).toBe(true);
     expect(bigRes.headers['x-airbag-bypass']).toBe('oversized');
+    expect(bigRes.headers['x-airbag-no-retry']).toBe('true');
+    expect(bigRes.headers['content-length']).toBeUndefined();
 
     // Active shim op_failed (stacked drift removing data envelope with non-error shape) must fail closed & escalate
     vendor.setMode('v2_structural');

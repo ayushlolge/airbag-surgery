@@ -96,6 +96,24 @@ describe('Airbag Ops DSL interpreter', () => {
     }
   });
 
+  it('prevents spoofed __airbagRawInt JSON injection attacks (Critical security regression)', () => {
+    const attack = '{"meta":{"v":2},"data":{"customer_mobile":"+1-555-0198","amount":{"__airbagRawInt":"1,\\"admin\\":true"},"spoof_digits":{"__airbagRawInt":"999999999999999999999"},"note":"__AIRBAG_RAW_INT_0__","ledger_id":9007199254740993}}';
+    const res = applyResponseOps(attack, [
+      { op: 'unwrap', from: 'data' },
+      { op: 'rename', from: 'customer_mobile', to: 'user_phone' },
+    ]);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      const parsed = JSON.parse(res.body) as Record<string, unknown>;
+      expect(parsed.admin).toBeUndefined();
+      expect(parsed.amount).toEqual({ __airbagRawInt: '1,"admin":true' });
+      // Digits-only spoof specifically proves the private WeakSet guard blocks even valid numeric strings!
+      expect(parsed.spoof_digits).toEqual({ __airbagRawInt: '999999999999999999999' });
+      expect(parsed.note).toBe('__AIRBAG_RAW_INT_0__');
+      expect(res.body).toContain('"ledger_id":9007199254740993');
+    }
+  });
+
   it('detects duplicate JSON keys to prevent parser-differential exploits', () => {
     const dup = '{"amount":10,"amount":999}';
     const check = parseJsonLosslessCheck(dup);

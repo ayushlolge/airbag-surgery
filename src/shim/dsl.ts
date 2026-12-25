@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 
 const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -57,13 +58,22 @@ interface RawIntSentinel {
   __airbagRawInt: string;
 }
 
+// Track parser-created sentinels privately so attacker JSON {"__airbagRawInt":"1,\"admin\":true"}
+// can NEVER spoof raw unescaped JSON splicing.
+const RAW_INT_SENTINELS = new WeakSet<object>();
+
+function createRawIntSentinel(rawDigits: string): RawIntSentinel {
+  const obj: RawIntSentinel = { __airbagRawInt: rawDigits };
+  RAW_INT_SENTINELS.add(obj);
+  return obj;
+}
+
 function isRawIntSentinel(val: unknown): val is RawIntSentinel {
   return (
     val !== null &&
     typeof val === 'object' &&
-    !Array.isArray(val) &&
-    Object.keys(val).length === 1 &&
-    typeof (val as Record<string, unknown>).__airbagRawInt === 'string'
+    RAW_INT_SENTINELS.has(val) &&
+    UNSAFE_INT_RE.test((val as RawIntSentinel).__airbagRawInt)
   );
 }
 
@@ -156,7 +166,8 @@ export function hasDuplicateJsonKeys(text: string): boolean {
 const UNSAFE_INT_RE = /^-?\d+$/;
 
 function stringifyPreservingRawInts(value: unknown): string {
-  const placeholderPrefix = '__AIRBAG_RAW_INT_';
+  const nonce = randomBytes(8).toString('hex');
+  const placeholderPrefix = `__AIRBAG_RAW_INT_${nonce}_`;
   const placeholders: string[] = [];
 
   const serialized = JSON.stringify(value, (_key, val) => {
@@ -170,8 +181,10 @@ function stringifyPreservingRawInts(value: unknown): string {
 
   if (placeholders.length === 0) return serialized;
 
-  return serialized.replace(/"__AIRBAG_RAW_INT_(\d+)__"/g, (_match, idxStr: string) => {
-    return placeholders[Number(idxStr)] ?? '0';
+  const placeholderRe = new RegExp(`"${placeholderPrefix}(\\d+)__"`, 'g');
+  return serialized.replace(placeholderRe, (_match, idxStr: string) => {
+    const raw = placeholders[Number(idxStr)] ?? '0';
+    return UNSAFE_INT_RE.test(raw) ? raw : '0';
   });
 }
 
@@ -212,7 +225,7 @@ export function parseJsonLosslessCheck(rawJsonText: string): {
 function parseWithRawSentinels(rawJsonText: string): unknown {
   return JSON.parse(rawJsonText, (_key, value, context) => {
     if (typeof value === 'number' && !Number.isSafeInteger(value) && context?.source && UNSAFE_INT_RE.test(context.source)) {
-      return { __airbagRawInt: context.source } satisfies RawIntSentinel;
+      return createRawIntSentinel(context.source);
     }
     return value;
   });

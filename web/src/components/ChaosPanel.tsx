@@ -97,9 +97,10 @@ export function ChaosPanel({
         <button
           type="button"
           className="btn-surgery"
-          disabled={busy || activeRules.length === 0}
+          disabled={busy || (!hasPr1 && activeRules.length === 0)}
           onClick={() => {
-            onRunPr1();
+            if (hasPr1) onOpenSurgeryTab();
+            else onRunPr1();
           }}
         >
           {hasPr1 ? 'View Surgery PR #1 (Opened)' : 'Run Surgery PR #1 (tsc + Anti-Game)'}

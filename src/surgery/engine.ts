@@ -302,7 +302,7 @@ export class SurgeryEngine {
       // Stage 2: Untyped boundary fallback scan
       const untypedBoundaries = scanUntypedBoundaries(join(workRoot, this.checkoutDir, 'src'));
 
-      // Stage 3: Synthesize remaining structured edits (optional OpenAI using type-only descriptors, or deterministic)
+      // Stage 3: Synthesize remaining structured edits (always excluding types.ts, already applied in Stage 1)
       const tokenizer = new PiiTokenizer('surgery-llm-strip');
       const remainingProposal = this.openai
         ? await proposeEditsWithOptionalOpenAi({
@@ -312,11 +312,10 @@ export class SurgeryEngine {
             typeDescriptors: tokenizer.stripValuesForLlm(v2Sample),
             openai: this.openai,
           })
-        : { ...proposal, edits: proposal.edits.slice(1) };
-      const remainingEdits =
-        remainingProposal.source === 'openai'
-          ? remainingProposal.edits.filter((e) => !e.file.endsWith('/types.ts'))
-          : remainingProposal.edits;
+        : proposal;
+      const remainingEdits = remainingProposal.edits.filter(
+        (e) => !e.file.replace(/\\/g, '/').endsWith('/types.ts')
+      );
       if (remainingProposal.source === 'openai') {
         this.emit('SURGERY', 'surgery', `Stage 3 OpenAI structured patcher proposed ${remainingEdits.length} edit(s) (type-only context)`);
       }

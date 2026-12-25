@@ -182,6 +182,11 @@ export async function createControlPlaneServer(options?: {
   const sseClients = new Set<{ raw: NodeJS.WritableStream; heartbeat: ReturnType<typeof setInterval> }>();
   let escEventSeq = 0;
 
+  const dropSseClient = (client: { raw: NodeJS.WritableStream; heartbeat: ReturnType<typeof setInterval> }) => {
+    clearInterval(client.heartbeat);
+    sseClients.delete(client);
+  };
+
   const pushEvent = (event: ProxyEvent) => {
     events.push(event);
     if (events.length > 150) events.shift();
@@ -190,7 +195,7 @@ export async function createControlPlaneServer(options?: {
       try {
         client.raw.write(payload);
       } catch {
-        sseClients.delete(client);
+        dropSseClient(client);
       }
     }
   };
@@ -318,7 +323,7 @@ export async function createControlPlaneServer(options?: {
       try {
         client.raw.write(payload);
       } catch {
-        sseClients.delete(client);
+        dropSseClient(client);
       }
     }
   };
@@ -354,6 +359,7 @@ export async function createControlPlaneServer(options?: {
   app.get('/api/state', async () => buildSnapshot());
 
   app.get('/api/events', async (req, reply) => {
+    reply.hijack();
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -367,18 +373,15 @@ export async function createControlPlaneServer(options?: {
         try {
           reply.raw.write(`: ping\n\n`);
         } catch {
-          clearInterval(client.heartbeat);
-          sseClients.delete(client);
+          dropSseClient(client);
         }
       }, 15000),
     };
     sseClients.add(client);
 
     req.raw.on('close', () => {
-      clearInterval(client.heartbeat);
-      sseClients.delete(client);
+      dropSseClient(client);
     });
-    return reply;
   });
 
   const PaySchema = z.object({
@@ -697,7 +700,7 @@ export async function createControlPlaneServer(options?: {
     surgery,
     url: 'http://127.0.0.1:3100',
     close: async () => {
-      sseClients.clear();
+      // Let Fastify's onClose hook clear all SSE heartbeat timers & sockets before closing vendor.
       await app.close();
       await vendor.close();
     },

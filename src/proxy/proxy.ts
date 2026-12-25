@@ -32,6 +32,7 @@ async function readBodyCapped(
 ): Promise<{ oversized: false; text: string } | { oversized: true }> {
   const lenHeader = res.headers.get('content-length');
   if (lenHeader && Number(lenHeader) > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
     return { oversized: true };
   }
   if (!res.body) {
@@ -267,6 +268,7 @@ export class AirbagProxy {
           routeMovedTo = movedHeader;
           outgoingPath = movedHeader;
           upstreamUrl = movedUrl;
+          await upstreamRes.body?.cancel().catch(() => undefined);
           this.emit('WARN', 'proxy', `Upstream 404 route move detected: ${req.path} -> ${movedHeader} (allowlisted alias)`);
           upstreamRes = await this.fetchImpl(upstreamUrl, {
             method,
@@ -310,14 +312,18 @@ export class AirbagProxy {
     if (bodyRead.oversized) {
       const overheadMs = preFetchMs + (tPost - tPostHeaders);
       this.recordOverhead(overheadMs);
+      delete responseHeaders['content-length'];
+      delete responseHeaders['content-encoding'];
+      responseHeaders['content-type'] = 'application/json';
       responseHeaders['x-airbag-bypass'] = 'oversized';
-      this.emit('WARN', 'proxy', `Oversized JSON payload (>${MAX_INSPECT_BYTES} bytes) bypassed on ${canonicalKey}`);
+      responseHeaders['x-airbag-no-retry'] = 'true';
+      this.emit('WARN', 'proxy', `Oversized JSON payload (>${MAX_INSPECT_BYTES} bytes) rejected on ${canonicalKey}`);
       return {
-        status: upstreamRes.status,
+        status: 413,
         headers: responseHeaders,
         body: JSON.stringify({ error: { code: 'AIRBAG_PAYLOAD_TOO_LARGE', message: 'Upstream JSON exceeded 2 MB inspection cap' } }),
         shimmed: false,
-        blocked: false,
+        blocked: true,
         ruleId: null,
         overheadMs,
         callerVersion,
