@@ -42,3 +42,6 @@ jobs:
 
       - name: Production dependency audit
         run: npm audit --omit=dev
+
+      - name: Verify non-root Docker image builds
+        run: docker build -t airbag-surgery:ci .

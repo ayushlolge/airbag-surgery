@@ -36,8 +36,11 @@ npm run cli -- check-policy airbag.policy.yaml
 # Run deterministic Anti-Gaming Gate on any unified git diff
 npm run cli -- audit-diff path/to/changes.diff
 
+# Build compiled standalone CLI binary (dist/cli/cli.js)
+npm run build:cli
+
 # Run standalone Airbag proxy in shadow mode against any allowlisted upstream
-npm run cli -- proxy --policy airbag.policy.yaml --upstream https://api.example.com --shadow
+node dist/cli/cli.js proxy --policy airbag.policy.yaml --upstream https://api.example.com --shadow --state ./airbag-state.json --seed ./baseline-seed.json
 
 # Run the 500-request steady-state hot-path benchmark
 npm run bench

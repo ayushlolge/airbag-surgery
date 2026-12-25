@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createStandaloneProxyServer, parseProxyCliArgs } from './cli/proxy-cmd.js';
 import { loadPolicy } from './policy/loader.js';
 import { checkDiffAntiGaming } from './surgery/anti-gaming.js';
@@ -68,8 +69,9 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
   };
 }
 
-const entryArg = process.argv[1] !== undefined ? resolve(process.argv[1]) : '';
-const isDirect = entryArg.endsWith('cli.ts') || entryArg.endsWith('cli.js');
+const isDirect =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isDirect) {
   const argv = process.argv.slice(2);
   if (argv[0] === 'proxy') {
@@ -108,8 +110,7 @@ if (isDirect) {
       console.log(`  metrics: ${server.url}/_airbag/metrics`);
       console.log(`  shadow report: ${server.url}/_airbag/shadow-report`);
       const stop = async () => {
-        server.persist();
-        await server.app.close();
+        await server.app.close(); // onClose hook handles persist() exactly once
         process.exit(0);
       };
       process.on('SIGINT', stop);

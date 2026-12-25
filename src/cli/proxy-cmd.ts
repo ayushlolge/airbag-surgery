@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { DriftDetector } from '../drift/detector.js';
 import { EscalationBot } from '../escalation/bot.js';
@@ -9,6 +9,7 @@ import { loadPolicy } from '../policy/loader.js';
 import { checkUpstreamUrlAllowed } from '../policy/ssrf.js';
 import { PiiTokenizer } from '../policy/tokenizer.js';
 import { AirbagProxy } from '../proxy/proxy.js';
+import { SlidingWindowRateLimiter } from '../security/rate-limiter.js';
 
 export interface ProxyCliArgs {
   policyPath: string;
@@ -33,16 +34,49 @@ export function parseProxyCliArgs(argv: string[]): { ok: true; args: ProxyCliArg
   let seedPath: string | undefined;
   let adminToken: string | undefined;
 
+  const readVal = (idx: number): string | null => {
+    const next = argv[idx + 1];
+    if (!next || next.startsWith('--')) return null;
+    return next;
+  };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]!;
-    if (flag === '--policy' && argv[i + 1]) policyPath = argv[++i]!;
-    else if (flag === '--upstream' && argv[i + 1]) upstreamUrl = argv[++i]!;
-    else if (flag === '--port' && argv[i + 1]) port = Number(argv[++i]!);
-    else if (flag === '--host' && argv[i + 1]) host = argv[++i]!;
-    else if (flag === '--state' && argv[i + 1]) statePath = argv[++i]!;
-    else if (flag === '--seed' && argv[i + 1]) seedPath = argv[++i]!;
-    else if (flag === '--admin-token' && argv[i + 1]) adminToken = argv[++i]!;
-    else if (flag === '--shadow') shadow = true;
+    if (flag === '--policy') {
+      const v = readVal(i);
+      if (!v) return { ok: false, error: 'Missing value for --policy' };
+      policyPath = v;
+      i++;
+    } else if (flag === '--upstream') {
+      const v = readVal(i);
+      if (!v) return { ok: false, error: 'Missing value for --upstream' };
+      upstreamUrl = v;
+      i++;
+    } else if (flag === '--port') {
+      const v = readVal(i);
+      if (!v) return { ok: false, error: 'Missing value for --port' };
+      port = Number(v);
+      i++;
+    } else if (flag === '--host') {
+      const v = readVal(i);
+      if (!v) return { ok: false, error: 'Missing value for --host' };
+      host = v;
+      i++;
+    } else if (flag === '--state') {
+      const v = readVal(i);
+      if (!v) return { ok: false, error: 'Missing value for --state' };
+      statePath = v;
+      i++;
+    } else if (flag === '--seed') {
+      const v = readVal(i);
+      if (!v) return { ok: false, error: 'Missing value for --seed' };
+      seedPath = v;
+      i++;
+    } else if (flag === '--admin-token') {
+      const v = readVal(i);
+      if (!v) return { ok: false, error: 'Missing value for --admin-token' };
+      adminToken = v;
+      i++;
+    } else if (flag === '--shadow') shadow = true;
     else if (flag === '--allow-loopback') allowLoopback = true;
     else return { ok: false, error: `Unknown or incomplete flag: ${flag}` };
   }
@@ -59,9 +93,21 @@ export function parseProxyCliArgs(argv: string[]): { ok: true; args: ProxyCliArg
   };
 }
 
-function loadSeedFile(seedPath: string, detector: DriftDetector, defaultEndpointKey?: string): number {
+const FORBIDDEN_SEED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_SEED_BYTES = 10 * 1024 * 1024;
+
+function loadSeedFile(
+  seedPath: string,
+  detector: DriftDetector,
+  allowedEndpoints: Record<string, unknown>,
+  defaultEndpointKey?: string
+): number {
   if (!existsSync(seedPath)) {
     throw new Error(`Seed file not found: ${seedPath}`);
+  }
+  const st = statSync(seedPath);
+  if (st.size > MAX_SEED_BYTES) {
+    throw new Error(`Seed file exceeds 10 MB limit: ${seedPath}`);
   }
   const parsed: unknown = JSON.parse(readFileSync(seedPath, 'utf8'));
   let seededEndpoints = 0;
@@ -69,6 +115,7 @@ function loadSeedFile(seedPath: string, detector: DriftDetector, defaultEndpoint
     if (!defaultEndpointKey) {
       throw new Error('Array seed file requires a single endpoint defined in airbag.policy.yaml');
     }
+    if (detector.getBaselineCohort(defaultEndpointKey)) return 0; // preserve persisted baseline!
     const samples = parsed.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x));
     if (samples.length > 0) {
       detector.seedBaseline(defaultEndpointKey, samples, 200);
@@ -76,7 +123,10 @@ function loadSeedFile(seedPath: string, detector: DriftDetector, defaultEndpoint
     }
   } else if (parsed !== null && typeof parsed === 'object') {
     for (const [epKey, val] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!Array.isArray(val)) continue;
+      if (FORBIDDEN_SEED_KEYS.has(epKey) || !Object.hasOwn(allowedEndpoints, epKey)) {
+        throw new Error(`Seed file references unknown or disallowed endpoint: ${epKey}`);
+      }
+      if (!Array.isArray(val) || detector.getBaselineCohort(epKey)) continue;
       const samples = val.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x));
       if (samples.length > 0) {
         detector.seedBaseline(epKey, samples, 200);
@@ -118,7 +168,9 @@ export async function createStandaloneProxyServer(
 
   const detector = new DriftDetector({ endpointConfigs });
   const store = args.statePath ? new StatePersistenceStore(args.statePath) : null;
-  const adminToken = args.adminToken ?? process.env.AIRBAG_ADMIN_TOKEN ?? undefined;
+  const rawAdminToken = args.adminToken ?? process.env.AIRBAG_ADMIN_TOKEN;
+  const adminToken = typeof rawAdminToken === 'string' && rawAdminToken.trim().length > 0 ? rawAdminToken.trim() : undefined;
+  const adminLimiter = new SlidingWindowRateLimiter({ maxRequests: 120, windowMs: 60_000 });
 
   // Hydrate persisted state BEFORE optional seed (only seed endpoints missing a persisted baseline).
   const saved = store?.load() ?? null;
@@ -128,7 +180,12 @@ export async function createStandaloneProxyServer(
   }
   if (args.seedPath) {
     const endpointKeys = Object.keys(policy.endpoints);
-    const count = loadSeedFile(args.seedPath, detector, endpointKeys.length === 1 ? endpointKeys[0] : undefined);
+    const count = loadSeedFile(
+      args.seedPath,
+      detector,
+      policy.endpoints,
+      endpointKeys.length === 1 ? endpointKeys[0] : undefined
+    );
     logger.info('baseline_seeded', { path: args.seedPath, endpoints: count });
   }
 
@@ -188,9 +245,17 @@ export async function createStandaloneProxyServer(
   };
 
   const requireAdmin = (
-    req: { headers: Record<string, string | string[] | undefined> },
-    reply: { code: (s: number) => { send: (b: unknown) => unknown } }
+    req: { ip?: string; headers: Record<string, string | string[] | undefined> },
+    reply: { code: (s: number) => { header: (k: string, v: string) => { send: (b: unknown) => unknown }; send: (b: unknown) => unknown } }
   ): boolean => {
+    const rl = adminLimiter.check(req.ip ?? 'local');
+    if (!rl.allowed) {
+      reply
+        .code(429)
+        .header('Retry-After', String(rl.retryAfterSec))
+        .send({ error: { code: 'RATE_LIMITED', message: `Too many requests; retry in ${rl.retryAfterSec}s` } });
+      return false;
+    }
     if (!adminToken) return true;
     const rawAuth = req.headers.authorization;
     const header = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;

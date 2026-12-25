@@ -531,12 +531,22 @@ export class AirbagProxy {
         this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
         if (this.mode === 'shadow' && this.stagedShadowRules.has(canonicalKey)) {
           const staged = this.stagedShadowRules.get(canonicalKey)!;
-          this.shadowWouldShimCount++;
+          const dryRun = applyResponseOps(rawBody, staged.response_ops);
+          if (!dryRun.ok) {
+            this.shadowWouldBlockCount++;
+            const sigKey = `${canonicalKey}:shadow_op_failed`;
+            if (this.shadowBlockedSignatures.has(sigKey) || this.shadowBlockedSignatures.size < 200) {
+              this.shadowBlockedSignatures.set(sigKey, (this.shadowBlockedSignatures.get(sigKey) ?? 0) + 1);
+            }
+            responseHeaders['x-airbag-shadow-would-block'] = 'shim_op_failed';
+          } else {
+            this.shadowWouldShimCount++;
+            responseHeaders['x-airbag-shadow-rule'] = staged.rule_id;
+          }
           if (this.shadowEndpointCounts.has(canonicalKey) || this.shadowEndpointCounts.size < 200) {
             this.shadowEndpointCounts.set(canonicalKey, (this.shadowEndpointCounts.get(canonicalKey) ?? 0) + 1);
           }
           responseHeaders['x-airbag-mode'] = 'shadow';
-          responseHeaders['x-airbag-shadow-rule'] = staged.rule_id;
           const overheadMs = preFetchMs + (performance.now() - tPost);
           this.recordOverhead(overheadMs);
           return {
@@ -925,6 +935,14 @@ export class AirbagProxy {
   promoteShadowRule(endpointKey: string): CompiledShimRule | null {
     const staged = this.stagedShadowRules.get(endpointKey);
     if (!staged) return null;
+    if (!this.policy.endpoints[endpointKey]) {
+      this.emit('BLOCK', 'policy', `Refused to promote ${staged.rule_id}: endpoint ${endpointKey} removed from policy`);
+      return null;
+    }
+    if (staged.route_rewrite && !isRouteAliasAllowed(this.policy, endpointKey, staged.route_rewrite.to_path)) {
+      this.emit('BLOCK', 'policy', `Refused to promote ${staged.rule_id}: route alias no longer allowlisted`);
+      return null;
+    }
     this.stagedShadowRules.delete(endpointKey);
     this.activeRules.set(endpointKey, staged);
     this.emit('SHIM', 'policy', `Promoted staged shadow rule ${staged.rule_id} to active enforce rules`);
@@ -946,6 +964,17 @@ export class AirbagProxy {
 
   setPolicy(nextPolicy: AirbagPolicy): void {
     this.policy = nextPolicy;
+    // Purge any active/staged rules whose endpoint or route rewrite is no longer allowed by the new policy.
+    for (const [epKey, rule] of this.activeRules.entries()) {
+      const ep = nextPolicy.endpoints[epKey];
+      const badRoute = rule.route_rewrite && !isRouteAliasAllowed(nextPolicy, epKey, rule.route_rewrite.to_path);
+      if (!ep || badRoute) this.activeRules.delete(epKey);
+    }
+    for (const [epKey, rule] of this.stagedShadowRules.entries()) {
+      const ep = nextPolicy.endpoints[epKey];
+      const badRoute = rule.route_rewrite && !isRouteAliasAllowed(nextPolicy, epKey, rule.route_rewrite.to_path);
+      if (!ep || badRoute) this.stagedShadowRules.delete(epKey);
+    }
     this.emit('INFO', 'policy', `Active policy reloaded (version=${nextPolicy.version}, default=${nextPolicy.default_action})`);
   }
 
@@ -999,6 +1028,7 @@ export class AirbagProxy {
     const rollbackUntil = new Date(Date.now() + ROLLBACK_DAYS_MS).toISOString();
     const retired = { ...rule, active: false, pending_retirement: false };
     this.retiredRules.set(rule.rule_id, { rule: retired, retiredAt, rollbackUntil });
+    this.stagedShadowRules.delete(endpointKey);
     for (const k of this.driftSignatureCounts.keys()) {
       if (k.startsWith(`${endpointKey}|`)) this.driftSignatureCounts.delete(k);
     }

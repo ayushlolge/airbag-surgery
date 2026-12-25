@@ -32,7 +32,7 @@ const ADDED_LINE_RULES: Array<{ rule: AntiGamingRule; pattern: RegExp }> = [
   { rule: 'test_skip', pattern: /\.(skip|only)\s*\(|\b(xit|xdescribe)\s*\(/ },
 ];
 
-function isTestPath(filePath: string): boolean {
+export function isTestPath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, '/');
   return (
     normalized.startsWith('tests/') ||

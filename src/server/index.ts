@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -157,7 +157,16 @@ export async function createControlPlaneServer(options?: {
     maxRequests: options?.adminRateLimitMax ?? 120,
     windowMs: 60_000,
   });
-  const adminToken = options?.adminToken ?? process.env.AIRBAG_ADMIN_TOKEN ?? undefined;
+  const rawAdminToken = options?.adminToken ?? process.env.AIRBAG_ADMIN_TOKEN;
+  const adminToken = typeof rawAdminToken === 'string' && rawAdminToken.trim().length > 0 ? rawAdminToken.trim() : undefined;
+  const deniedAuditLimiter = new SlidingWindowRateLimiter({ maxRequests: 1, windowMs: 10_000, maxKeys: 500 });
+  const webhookLimiter = new SlidingWindowRateLimiter({ maxRequests: 60, windowMs: 60_000, maxKeys: 500 });
+  const recordDeniedAudit = (actor: string, action: string, target: string, reason: string) => {
+    // Throttle denied audit entries per IP to prevent sync disk-I/O flooding under brute force.
+    if (deniedAuditLimiter.check(`${actor}|${action}`).allowed) {
+      auditLog.record({ actor, action, target, outcome: 'denied', details: { reason } });
+    }
+  };
   const githubWebhookSecret = options?.githubWebhookSecret ?? process.env.GITHUB_WEBHOOK_SECRET ?? undefined;
 
   const vendor = createVendorServer();
@@ -436,7 +445,7 @@ export async function createControlPlaneServer(options?: {
     const clientKey = req.ip ?? 'local';
     const rl = adminLimiter.check(clientKey);
     if (!rl.allowed) {
-      auditLog.record({ actor: clientKey, action: 'admin_rate_limit', target: 'api', outcome: 'denied' });
+      recordDeniedAudit(clientKey, 'admin_rate_limit', 'api', 'rate_limited');
       reply
         .code(429)
         .header('Retry-After', String(rl.retryAfterSec))
@@ -447,14 +456,14 @@ export async function createControlPlaneServer(options?: {
     const rawAuth = req.headers.authorization;
     const header = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
     if (!header || !header.startsWith('Bearer ')) {
-      auditLog.record({ actor: clientKey, action: 'admin_auth', target: 'api', outcome: 'denied', details: { reason: 'missing_bearer' } });
+      recordDeniedAudit(clientKey, 'admin_auth', 'api', 'missing_bearer');
       reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Valid Bearer admin token required' } });
       return false;
     }
     const provided = Buffer.from(header.slice('Bearer '.length).trim(), 'utf8');
     const expected = Buffer.from(adminToken, 'utf8');
     if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
-      auditLog.record({ actor: clientKey, action: 'admin_auth', target: 'api', outcome: 'denied', details: { reason: 'invalid_token' } });
+      recordDeniedAudit(clientKey, 'admin_auth', 'api', 'invalid_token');
       reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Invalid Bearer admin token' } });
       return false;
     }
@@ -515,6 +524,7 @@ export async function createControlPlaneServer(options?: {
   });
 
   app.get('/api/shadow/report', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
     const query = (req.query ?? {}) as { format?: string };
     const report = proxy.getShadowReport();
     if (query.format === 'markdown') {
@@ -560,6 +570,8 @@ export async function createControlPlaneServer(options?: {
       return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'yaml string required (max 64KB)' } });
     }
     try {
+      const prevYamlHash = createHash('sha256').update(activePolicyYaml, 'utf8').digest('hex').slice(0, 16);
+      const nextYamlHash = createHash('sha256').update(parsed.data.yaml, 'utf8').digest('hex').slice(0, 16);
       const nextBase = parsePolicyYaml(parsed.data.yaml);
       policy = {
         ...nextBase,
@@ -572,7 +584,7 @@ export async function createControlPlaneServer(options?: {
         action: 'policy_updated',
         target: 'airbag.policy.yaml',
         outcome: 'allowed',
-        details: { version: policy.version, endpoints: Object.keys(policy.endpoints) },
+        details: { version: policy.version, endpoints: Object.keys(policy.endpoints), prevYamlHash, nextYamlHash },
       });
       broadcastState();
       return { updated: true, summary: buildSnapshot().policySummary };
@@ -609,7 +621,14 @@ export async function createControlPlaneServer(options?: {
     scoped.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => {
       done(null, body);
     });
-    scoped.post('/webhooks/github', async (req, reply) => {
+    scoped.post('/webhooks/github', { bodyLimit: 262_144 }, async (req, reply) => {
+      const whRl = webhookLimiter.check(req.ip ?? 'github');
+      if (!whRl.allowed) {
+        return reply
+          .code(429)
+          .header('Retry-After', String(whRl.retryAfterSec))
+          .send({ error: { code: 'RATE_LIMITED', message: 'Too many webhook requests' } });
+      }
       if (!githubWebhookSecret) {
         return reply.code(503).send({
           error: { code: 'WEBHOOK_NOT_CONFIGURED', message: 'GITHUB_WEBHOOK_SECRET not configured' },
@@ -619,13 +638,7 @@ export async function createControlPlaneServer(options?: {
       const sigHeader = req.headers['x-hub-signature-256'];
       const sig = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
       if (!verifyGitHubWebhookSignature({ rawBody: rawBuf, signatureHeader: sig, secret: githubWebhookSecret })) {
-        auditLog.record({
-          actor: req.ip ?? 'github',
-          action: 'github_webhook',
-          target: '/webhooks/github',
-          outcome: 'denied',
-          details: { reason: 'invalid_signature' },
-        });
+        recordDeniedAudit(req.ip ?? 'github', 'github_webhook', '/webhooks/github', 'invalid_signature');
         return reply.code(401).send({ error: { code: 'INVALID_SIGNATURE', message: 'HMAC-SHA256 verification failed' } });
       }
       let payload: unknown;
@@ -636,7 +649,10 @@ export async function createControlPlaneServer(options?: {
       }
       const evtHeader = req.headers['x-github-event'];
       const evtName = Array.isArray(evtHeader) ? evtHeader[0] : evtHeader;
-      const parsedEvt = parseGitHubWebhookEvent(evtName, payload);
+      const parsedEvt = parseGitHubWebhookEvent(evtName, payload, {
+        baseBranch: process.env.GITHUB_BASE_BRANCH ?? 'main',
+        expectedRepo: githubCfg ? `${githubCfg.owner}/${githubCfg.repo}` : undefined,
+      });
       if (parsedEvt.kind === 'ping') return { ok: true, event: 'ping' };
       if (parsedEvt.kind === 'ignored') return { ok: true, ignored: true, reason: parsedEvt.reason };
 
@@ -850,6 +866,13 @@ export async function createControlPlaneServer(options?: {
     }
     const previousMode = proxy.getMode();
     proxy.setMode(parsed.data.mode);
+    auditLog.record({
+      actor: req.ip ?? 'admin',
+      action: 'proxy_mode_changed',
+      target: 'proxy',
+      outcome: 'allowed',
+      details: { from: previousMode, to: parsed.data.mode },
+    });
     persistNow();
     broadcastState();
     return { mode: parsed.data.mode, previousMode };
@@ -1065,6 +1088,7 @@ if (isDirectEntry) {
   const cp = await createControlPlaneServer({
     vendorPort,
     persistencePath: resolve(ROOT_DIR, '.airbag-state/state-snapshot.json'),
+    auditLogPath: process.env.AIRBAG_AUDIT_LOG_PATH ?? resolve(ROOT_DIR, '.airbag-state/audit.jsonl'),
   });
   await cp.app.listen({ port, host });
   console.log(`\n  Airbag + Surgery Control Plane running at http://${host}:${port}`);

@@ -249,7 +249,12 @@ export class DriftDetector {
   private buildStratum(endpointKey: string, obj: Record<string, unknown>): string {
     const { stratifyBy } = this.getConfig(endpointKey);
     if (stratifyBy.length === 0) return 'default';
-    return stratifyBy.map((k) => String(readDotOrFlatValue(obj, k) ?? 'unknown')).join(':');
+    if (stratifyBy.length === 1) {
+      return String(readDotOrFlatValue(obj, stratifyBy[0]!) ?? 'unknown');
+    }
+    return stratifyBy
+      .map((k) => encodeURIComponent(String(readDotOrFlatValue(obj, k) ?? 'unknown')))
+      .join(':');
   }
 
   private recordBaselineSample(endpointKey: string, obj: Record<string, unknown>): void {
@@ -381,7 +386,7 @@ export class DriftDetector {
     }
     if (meta.statusCode >= 200 && meta.statusCode < 300) {
       for (const candidate of errorCandidates) {
-        const hasSuccessAnchor = successAnchorKeys.some((k) => Object.hasOwn(candidate.obj, k));
+        const hasSuccessAnchor = successAnchorKeys.some((k) => readDotOrFlatValue(candidate.obj, k) !== undefined);
         if (hasSuccessAnchor) continue;
         for (const errKey of ERROR_KEYS) {
           if (Object.hasOwn(candidate.obj, errKey) && isTruthyErrorValue(candidate.obj[errKey])) {
@@ -524,6 +529,7 @@ export class DriftDetector {
     const epEpochs = this.epochBaselines.get(endpointKey);
     const epEnums = this.enumBaselines.get(endpointKey);
 
+    const epochDriftedKeys = new Set<string>();
     for (const [key, val] of collectFlatLeafEntries(unwrapped)) {
       const leafKey = key.includes('.') ? key.slice(key.lastIndexOf('.') + 1) : key;
       if (typeof val === 'number' && Number.isFinite(val)) {
@@ -545,6 +551,7 @@ export class DriftDetector {
             impliedYearUnderBase > cfg.epochYearRange[1];
 
           if (exitedEra && observedEpoch && observedEpoch.unit !== baseEpochUnit) {
+            epochDriftedKeys.add(key);
             this.eventSeq++;
             events.push({
               eventId: makeEventId('evt_ep', this.eventSeq),
@@ -573,8 +580,8 @@ export class DriftDetector {
           }
         }
 
-        // 4b. Stratified Magnitude / Unit Scale shift (skip refunds/zeros <= 0 & categorical code/ID fields)
-        if (val > 0 && !NON_MAGNITUDE_KEY_RE.test(leafKey)) {
+        // 4b. Stratified Magnitude / Unit Scale shift (skip refunds/zeros <= 0, categorical codes & epoch-jumped keys!)
+        if (val > 0 && !NON_MAGNITUDE_KEY_RE.test(leafKey) && !epochDriftedKeys.has(key) && !epEpochs?.has(key)) {
           const statKey = `${endpointKey}|${key}|${stratum}`;
           const series = this.numericStats.get(statKey);
           if (series && series.values.length > 0) {

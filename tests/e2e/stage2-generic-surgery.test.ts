@@ -186,6 +186,7 @@ describe('Stage 2 — Generic TypeScript Compiler API Surgery', () => {
       workRoot: process.cwd(),
       checkoutDir: 'demo-checkout',
       rule,
+      targetInterfaces: ['ChargeResponse'],
     });
     expect(plan.filesTouched).toContain('demo-checkout/src/types.ts');
     expect(plan.filesTouched).toContain('demo-checkout/src/payment-client.ts');
