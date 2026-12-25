@@ -1,12 +1,18 @@
 # Airbag + Surgery
 
+[![CI](https://github.com/ayushlolge/airbag-surgery/actions/workflows/ci.yml/badge.svg)](https://github.com/ayushlolge/airbag-surgery/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ayushlolge/airbag-surgery)](https://github.com/ayushlolge/airbag-surgery/releases/tag/v2.1.0)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 **Zero-downtime runtime API drift absorption via deterministic, non-LLM shims — paired with two-phase, compiler-verified Pull Requests that migrate caller code and safely delete the temporary shim.**
 
-- **0 LLM calls** in the runtime hot path (`p50 = 0.24 ms · p99 = 1.76 ms` steady-state across 500 local requests)
+- **0 LLM calls** in the runtime hot path (`p50 = 0.23 ms · p99 = 1.06 ms · max = 1.39 ms` steady-state across 500 local requests)
+- **Standalone AI-agent MCP firewall** (`npm run demo:mcp` / `airbag mcp-guard`) — catches silent empty `{}` tool-schema drift before LLMs hallucinate
+- **Generic TypeScript Compiler API Surgery** — works on arbitrary TS repositories, not just the demo fixture
 - **Zero OpenAPI spec required** — learns frozen schema cohorts from live/recorded JSON payloads
 - **HTTP-200 Semantic Ghost-Bug Guard** — catches `49.99 → 4999` (100× scale), `s → ms / µs / ns` epoch jumps, and wrapped `200 { error }` payloads
 - **Two-Phase Safe Shim Retirement** — PR #1 migrates caller code + adds `X-Airbag-Schema-Version: v2`; PR #2 deletes the temporary shim after `0% v1` traffic drains
-- **Zero Docker required** for local MVP (runs natively on Node.js 22+/26+ with real `tsc --noEmit` and `git worktree` isolation)
+- **Enterprise Ops Ready (Local & Docker)** — tamper-evident SHA-256 audit log, bounded LRU rate limiter, raw-body GitHub webhook receiver, live Policy Editor & Ops UI, non-root `Dockerfile`
 
 ## Quickstart
 
