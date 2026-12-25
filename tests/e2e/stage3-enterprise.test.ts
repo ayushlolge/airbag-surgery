@@ -158,4 +158,25 @@ describe('Stage 3 — Enterprise Ops Foundations (Audit Log, Rate Limiter, GitHu
       await cp.close();
     }
   });
+
+  it('S3.5: demoMode locks PUT /api/policy with 403 DEMO_READONLY_POLICY on public demos', async () => {
+    const cp = await createControlPlaneServer({ vendorPort: 0, demoMode: true });
+    await cp.app.listen({ port: 0, host: '127.0.0.1' });
+    const addr = cp.app.server.address();
+    const url = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+    try {
+      const res = await fetch(`${url}/api/policy`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ yaml: 'version: 1' }),
+      });
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error?: { code?: string } };
+      expect(body.error?.code).toBe('DEMO_READONLY_POLICY');
+      // Read routes stay open for interactive demo visitors
+      expect((await fetch(`${url}/api/state`)).status).toBe(200);
+    } finally {
+      await cp.close();
+    }
+  });
 });

@@ -11,10 +11,13 @@ COPY web ./web
 COPY demo-checkout ./demo-checkout
 RUN npm run build
 
-# Stage 2: Non-root runtime image (read-only rootfs friendly; proxy + control-plane mode)
-# Note: For in-container Surgery PR generation, install `git` and mount writable `.git` + `.airbag-worktrees`.
+# Stage 2: Non-root runtime image with git so Act 3 Surgery PR #1/#2 work live inside hosted demos
 FROM node:22-slim AS runtime
 WORKDIR /app
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git \
+  && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production \
     HOME=/tmp \
@@ -26,9 +29,15 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/demo-checkout ./demo-checkout
-COPY --from=builder /app/airbag.policy.yaml ./airbag.policy.yaml
+COPY --from=builder /app/tsconfig.json /app/airbag.policy.yaml ./
 
-RUN mkdir -p /app/.airbag-state /app/shims && chown -R node:node /app/.airbag-state /app/shims
+# Initialize a clean local throwaway git repo so SurgeryEngine worktree diffs work with 0 remote tokens.
+RUN mkdir -p /app/.airbag-state /app/.airbag-worktrees /app/shims \
+  && printf '.airbag-state\n.airbag-worktrees\nnode_modules\ndist\n' > /app/.gitignore \
+  && git init -b main \
+  && git -c user.name="Airbag Demo" -c user.email="demo@local" add demo-checkout airbag.policy.yaml tsconfig.json .gitignore \
+  && git -c user.name="Airbag Demo" -c user.email="demo@local" commit -m "chore: demo baseline" \
+  && chown -R node:node /app/.git /app/.airbag-state /app/.airbag-worktrees /app/shims /app/.gitignore
 
 USER node
 EXPOSE 3100

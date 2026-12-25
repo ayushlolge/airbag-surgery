@@ -149,10 +149,12 @@ export async function createControlPlaneServer(options?: {
   adminToken?: string;
   githubWebhookSecret?: string;
   adminRateLimitMax?: number;
+  demoMode?: boolean;
 }): Promise<ControlPlaneHandle> {
   loadDotEnvIfPresent(resolve(ROOT_DIR, '.env'));
   const store = options?.persistencePath ? new StatePersistenceStore(options.persistencePath) : null;
   const auditLog = new AuditLog(options?.auditLogPath);
+  const demoMode = options?.demoMode ?? process.env.AIRBAG_DEMO_MODE === '1';
   const adminLimiter = new SlidingWindowRateLimiter({
     maxRequests: options?.adminRateLimitMax ?? 120,
     windowMs: 60_000,
@@ -564,6 +566,14 @@ export async function createControlPlaneServer(options?: {
   });
 
   app.put('/api/policy', async (req, reply) => {
+    if (demoMode) {
+      return reply.code(403).send({
+        error: {
+          code: 'DEMO_READONLY_POLICY',
+          message: 'Policy editing is disabled on the public live demo. Run locally to edit airbag.policy.yaml.',
+        },
+      });
+    }
     if (!requireAdmin(req, reply)) return reply;
     const parsed = z.object({ yaml: z.string().min(1).max(65_536) }).safeParse(req.body ?? {});
     if (!parsed.success) {
