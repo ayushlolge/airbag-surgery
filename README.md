@@ -36,8 +36,14 @@ npm run cli -- check-policy airbag.policy.yaml
 # Run deterministic Anti-Gaming Gate on any unified git diff
 npm run cli -- audit-diff path/to/changes.diff
 
+# Run standalone Airbag proxy in shadow mode against any allowlisted upstream
+npm run cli -- proxy --policy airbag.policy.yaml --upstream https://api.example.com --shadow
+
 # Run the 500-request steady-state hot-path benchmark
 npm run bench
+
+# Optional: verify live GitHub Issues, PR #1, and PR #2 on a throwaway demo repo
+npx tsx scripts/verify-github-e2e.ts --confirm-demo-repo
 ```
 
 ## Optional Environment Variables

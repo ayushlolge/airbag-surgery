@@ -10,7 +10,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { Octokit } from '@octokit/rest';
 import { stringify as stringifyYaml } from 'yaml';
 import { PiiTokenizer } from '../policy/tokenizer.js';
@@ -24,6 +23,7 @@ import {
   validateEditPathSafe,
   type StructuredFileEdit,
 } from './patcher.js';
+import { runContractReplayInSandbox, runCustomContractVerify } from './sandbox-runner.js';
 
 export interface PullRequestRecord {
   prId: string;
@@ -58,6 +58,7 @@ export interface SurgeryEngineOptions {
   srcFileNames?: string[];
   worktreesRoot?: string;
   shimRuleStorePath?: string; // tracked in git (default "shims") so PR #2 produces real git deletion diff!
+  contractVerifyArgs?: string[]; // optional array-only Node script args (no shell interpolation, secret-stripped env)
   openai?: { apiKey: string; model: string };
   github?: { token: string; owner: string; repo: string; baseBranch?: string };
   onEvent?: (event: ProxyEvent) => void;
@@ -145,6 +146,7 @@ export class SurgeryEngine {
   private readonly srcFileNames: string[];
   private readonly worktreesRoot: string;
   private readonly shimRuleStorePath: string;
+  private readonly contractVerifyArgs?: string[];
   private readonly openai?: { apiKey: string; model: string };
   private readonly github?: { token: string; owner: string; repo: string; baseBranch?: string };
   private readonly onEvent?: (event: ProxyEvent) => void;
@@ -159,6 +161,7 @@ export class SurgeryEngine {
     this.srcFileNames = options.srcFileNames ?? ['payment-client.ts', 'checkout-service.ts', 'sms-notifier.ts'];
     this.worktreesRoot = resolve(this.repoRoot, options.worktreesRoot ?? '.airbag-worktrees');
     this.shimRuleStorePath = options.shimRuleStorePath ?? 'shims';
+    this.contractVerifyArgs = options.contractVerifyArgs;
     this.openai = options.openai;
     this.github = options.github;
     this.onEvent = options.onEvent;
@@ -227,20 +230,24 @@ export class SurgeryEngine {
     return [...touched];
   }
 
-  private async verifyMigratedV2Contract(
+  private verifyMigratedV2Contract(
     workRoot: string,
     rule: CompiledShimRule,
     v2Sample: Record<string, unknown>
-  ): Promise<{ passed: boolean; output: string }> {
+  ): { passed: boolean; output: string } {
+    if (this.contractVerifyArgs) {
+      return runCustomContractVerify({
+        cwd: workRoot,
+        args: this.contractVerifyArgs,
+      });
+    }
+
     try {
-      // Load the migrated payment-client & checkout-service from the isolated worktree via tsx/import
       const paymentFile = join(workRoot, this.checkoutDir, 'src', 'payment-client.ts');
       const serviceFile = join(workRoot, this.checkoutDir, 'src', 'checkout-service.ts');
       const paymentCode = readFileSync(paymentFile, 'utf8');
       const serviceCode = readFileSync(serviceFile, 'utf8');
 
-      // Structural assertions + real dynamic execution via node --import tsx isn't guaranteed inside sub-import
-      // unless imported directly; vitest & tsx both support dynamic import of .ts files cleanly!
       if (!paymentCode.includes(`'${rule.capability_header}': 'v2'`)) {
         return { passed: false, output: `Missing capability header ${rule.capability_header}: 'v2'` };
       }
@@ -252,56 +259,17 @@ export class SurgeryEngine {
       if (!serviceCode.includes(newField)) {
         return { passed: false, output: `checkout-service.ts does not consume ${newField}` };
       }
-
-      const mod = (await import(`${pathToFileURL(serviceFile).href}?t=${Date.now()}`)) as {
-        processCheckout: (
-          baseUrl: string,
-          input: { amount: number; currency: string; user_phone: string },
-          idemKey: string,
-          fetchImpl: typeof fetch
-        ) => Promise<{ chargeId: string; amount: number; phone: string; status: string }>;
-      };
-
-      let capturedUrl = '';
-      let capturedHeader = '';
-      const receipt = await mod.processCheckout(
-        'http://contract.test',
-        { amount: 49.99, currency: 'USD', user_phone: '+1-555-0198' },
-        'idem_contract_v2',
-        async (url, init) => {
-          capturedUrl = String(url);
-          const hdrs = (init?.headers ?? {}) as Record<string, string>;
-          capturedHeader = hdrs[rule.capability_header] ?? '';
-          return new Response(JSON.stringify(v2Sample), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          });
-        }
-      );
-
-      if (!capturedUrl.endsWith('/v2/payments/charge')) {
-        return { passed: false, output: `Unexpected URL: ${capturedUrl}` };
-      }
-      if (capturedHeader !== 'v2') {
-        return { passed: false, output: `Missing capability header value 'v2' (got '${capturedHeader}')` };
-      }
       const unwrapOp = rule.response_ops.find((o) => o.op === 'unwrap');
       const unwrapKey = unwrapOp?.op === 'unwrap' ? unwrapOp.from : null;
-      const inner = (
-        unwrapKey && unwrapKey in v2Sample && v2Sample[unwrapKey] !== null && typeof v2Sample[unwrapKey] === 'object'
-          ? v2Sample[unwrapKey]
-          : v2Sample.data ?? v2Sample
-      ) as Record<string, unknown>;
-      if (receipt.phone !== String(inner[newField] ?? '')) {
-        return { passed: false, output: `Receipt phone mismatch: ${receipt.phone}` };
-      }
-      if (receipt.amount !== Number(inner.amount)) {
-        return { passed: false, output: `Receipt amount mismatch: ${receipt.amount} vs ${inner.amount}` };
-      }
-      return {
-        passed: true,
-        output: `PASS: ${capturedUrl} sent ${rule.capability_header}: v2, unwrapped payload, receipt=${receipt.chargeId} (${receipt.amount} USD, ${receipt.phone})`,
-      };
+
+      return runContractReplayInSandbox({
+        repoRoot: this.repoRoot,
+        serviceFile,
+        capabilityHeader: rule.capability_header,
+        newField,
+        unwrapKey,
+        v2Sample,
+      });
     } catch (err) {
       return {
         passed: false,
@@ -472,8 +440,8 @@ export class SurgeryEngine {
       this.emit('SURGERY', 'surgery', 'Anti-Gaming Gate PASSED (0 suppressions, 0 skips, 0 test edits)');
       this.emit('SURGERY', 'surgery', `Post-patch tsc --noEmit PASSED: ${tscSummary}`);
 
-      // Stage 7: Replay against sanitized v2 fixture (without touching demo-checkout/tests/!)
-      const v2Contract = await this.verifyMigratedV2Contract(workRoot, rule, v2Sample);
+      // Stage 7: Replay against sanitized v2 fixture in secret-stripped child subprocess (without touching tests/!)
+      const v2Contract = this.verifyMigratedV2Contract(workRoot, rule, v2Sample);
       if (!v2Contract.passed) {
         throw new Error(`v2 contract replay FAILED: ${v2Contract.output}`);
       }

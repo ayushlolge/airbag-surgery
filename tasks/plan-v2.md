@@ -15,10 +15,10 @@ Canonical detailed plan: [`docs/superpowers/plans/2026-12-25-airbag-v2-plan.md`]
 - [x] **Checkpoint B**
 
 ## Phase C — Secret-Isolated Surgery Sandbox & Live GitHub E2E
-- [ ] **C1:** Replace in-process `import()` with secret-stripped child subprocess (`src/surgery/sandbox-runner.ts`)
-- [ ] **C2:** Support arbitrary consumer repo verification script (`contractVerifyArgs`)
-- [ ] **C3:** Add `scripts/verify-github-e2e.ts` with `--confirm-demo-repo` safety guard
-- [ ] **Checkpoint C**
+- [x] **C1:** Replace in-process `import()` with secret-stripped child subprocess (`src/surgery/sandbox-runner.ts`)
+- [x] **C2:** Support arbitrary consumer repo verification script (`contractVerifyArgs`)
+- [x] **C3:** Add `scripts/verify-github-e2e.ts` with `--confirm-demo-repo` safety guard
+- [x] **Checkpoint C**
 
 ## Phase D — Nested Drift, Container Packaging & MCP Wedge PoC
 - [ ] **D1:** Recursive depth-2 nested object leaf flattening + end-to-end `move_path` healing
