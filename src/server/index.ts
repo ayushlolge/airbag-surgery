@@ -187,6 +187,20 @@ export async function createControlPlaneServer(options?: {
     sseClients.delete(client);
   };
 
+  const cleanupSseClients = () => {
+    for (const client of [...sseClients]) {
+      clearInterval(client.heartbeat);
+      const sock = client.raw as { end?: () => void; destroy?: () => void };
+      try {
+        sock.end?.();
+        sock.destroy?.();
+      } catch {
+        // Ignore already-closed socket
+      }
+      sseClients.delete(client);
+    }
+  };
+
   const pushEvent = (event: ProxyEvent) => {
     events.push(event);
     if (events.length > 150) events.shift();
@@ -339,15 +353,7 @@ export async function createControlPlaneServer(options?: {
   });
 
   app.addHook('onClose', async () => {
-    for (const client of sseClients) {
-      clearInterval(client.heartbeat);
-      try {
-        (client.raw as { end?: () => void }).end?.();
-      } catch {
-        // Ignore already-closed socket
-      }
-    }
-    sseClients.clear();
+    cleanupSseClients();
   });
 
   app.get('/api/health', async () => ({
@@ -691,6 +697,7 @@ export async function createControlPlaneServer(options?: {
     message: 'Baseline cohort v1 frozen (N=50 USD + N=50 JPY) — zero OpenAPI spec required',
   });
 
+  let closed = false;
   const handle: ControlPlaneHandle = {
     app,
     vendor,
@@ -700,7 +707,12 @@ export async function createControlPlaneServer(options?: {
     surgery,
     url: 'http://127.0.0.1:3100',
     close: async () => {
-      // Let Fastify's onClose hook clear all SSE heartbeat timers & sockets before closing vendor.
+      if (closed) return;
+      closed = true;
+      // CRITICAL: Fastify's app.close() waits for keep-alive sockets BEFORE running onClose hooks!
+      // Tear down SSE timers/streams FIRST to prevent a 30s+ shutdown deadlock.
+      cleanupSseClients();
+      app.server.closeAllConnections?.();
       await app.close();
       await vendor.close();
     },

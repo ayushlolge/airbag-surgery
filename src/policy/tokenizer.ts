@@ -11,7 +11,7 @@ const SENSITIVE_HEADERS = new Set([
   'x-hub-signature-256',
 ]);
 
-const PHONE_REGEX = /^\+?[\d][\d\-\s()]{6,}\d$/;
+const PHONE_REGEX = /^\+?[\d(][\d\-\s()]{6,}\d$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SECRET_PATTERN = /(Bearer\s+[A-Za-z0-9._\-]{8,}|sk_[A-Za-z0-9_]{8,}|ghp_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_\-]{10,}|eyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+)/g;
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?Z?)?$/;

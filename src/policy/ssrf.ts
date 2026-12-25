@@ -9,11 +9,21 @@ export interface SsrfCheckResult {
 
 function parseIpv4MappedIpv6(ip: string): string | null {
   const lower = ip.toLowerCase();
-  if (!lower.startsWith('::ffff:')) return null;
-  const suffix = lower.slice('::ffff:'.length);
-  if (isIP(suffix) === 4) return suffix;
-  // Node's URL normalizes [::ffff:127.0.0.1] to hex form [::ffff:7f00:1].
-  const hextets = suffix.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (lower.startsWith('::ffff:')) {
+    const suffix = lower.slice('::ffff:'.length);
+    if (isIP(suffix) === 4) return suffix;
+    const hextets = suffix.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (!hextets) return null;
+    const hi = parseInt(hextets[1]!, 16);
+    const lo = parseInt(hextets[2]!, 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  // Handle expanded IPv4-mapped IPv6 forms (e.g. 0:0:0:0:0:ffff:7f00:1 or 0:0:0:0:0:ffff:127.0.0.1)
+  const expanded = lower.match(/^(?:0{1,4}:){5}ffff:(.+)$/);
+  if (!expanded) return null;
+  const tail = expanded[1]!;
+  if (isIP(tail) === 4) return tail;
+  const hextets = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
   if (!hextets) return null;
   const hi = parseInt(hextets[1]!, 16);
   const lo = parseInt(hextets[2]!, 16);

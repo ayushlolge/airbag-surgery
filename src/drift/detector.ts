@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { detectEnvelopeUnwrap } from './envelope.js';
+import { COMMON_ENVELOPES, detectEnvelopeUnwrap } from './envelope.js';
 import type {
   DriftEvent,
   JsonLeafType,
@@ -30,7 +30,7 @@ interface NumericSeries {
 }
 
 const ERROR_KEYS = ['error', 'errors', 'err', 'failure'] as const;
-const PHONE_FORMAT_RE = /^\+?[\d][\d\-\s()]{6,}\d$/;
+const PHONE_FORMAT_RE = /^\+?[\d(][\d\-\s()]{6,}\d$/;
 const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?Z?)?$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -291,40 +291,53 @@ export class DriftDetector {
     const now = new Date().toISOString();
     const baselineKeys = Object.keys(baseline.leaves);
 
-    // 1. HTTP-200 truthy error envelope detection (run on raw payload BEFORE unwrap!)
+    // 1. HTTP-200 truthy error envelope detection (check raw payload AND common envelope wrappers!)
     const successAnchorKeys = baselineKeys.filter(
       (k) => !(ERROR_KEYS as readonly string[]).includes(k) && (k.endsWith('_id') || k === 'status' || k === 'amount')
     );
-    const rawHasSuccessAnchor = successAnchorKeys.some((k) => k in payload);
-    if (meta.statusCode >= 200 && meta.statusCode < 300 && !rawHasSuccessAnchor) {
-      for (const errKey of ERROR_KEYS) {
-        if (errKey in payload && isTruthyErrorValue(payload[errKey])) {
-          this.eventSeq++;
-          events.push({
-            eventId: makeEventId('evt_err', this.eventSeq),
-            signature: makeSignature(endpointKey, 'semantic_error_envelope', [errKey]),
-            endpointKey,
-            kind: 'semantic_error_envelope',
-            severity: 'CRITICAL',
-            timestamp: now,
-            baselineCohortId: baseline.cohortId,
-            observedCohortId: 'error_200',
-            envelopeDetected: null,
-            routeMovedTo: meta.routeMovedTo ?? null,
-            removedPaths: [],
-            addedPaths: [],
-            typeChanges: [],
-            semanticDetails: {
-              field: errKey,
-              errorValueSummary: typeof payload[errKey] === 'string'
-                ? String(payload[errKey]).slice(0, 80)
-                : `non-empty ${Array.isArray(payload[errKey]) ? 'array' : typeof payload[errKey]}`,
-              sampleCount: baseline.sampleCount,
-              belowSampleFloor: false,
-            },
-            sanitizedSample: payload,
-          });
-          return events; // Error envelope completely replaces normal schema — stop further diff noise.
+    const errorCandidates: Array<{ obj: Record<string, unknown>; envKey: string | null }> = [
+      { obj: payload, envKey: null },
+    ];
+    for (const envKey of COMMON_ENVELOPES) {
+      const inner = payload[envKey];
+      if (inner !== null && typeof inner === 'object' && !Array.isArray(inner)) {
+        errorCandidates.push({ obj: inner as Record<string, unknown>, envKey });
+      }
+    }
+    if (meta.statusCode >= 200 && meta.statusCode < 300) {
+      for (const candidate of errorCandidates) {
+        const hasSuccessAnchor = successAnchorKeys.some((k) => Object.hasOwn(candidate.obj, k));
+        if (hasSuccessAnchor) continue;
+        for (const errKey of ERROR_KEYS) {
+          if (Object.hasOwn(candidate.obj, errKey) && isTruthyErrorValue(candidate.obj[errKey])) {
+            const errVal = candidate.obj[errKey];
+            this.eventSeq++;
+            events.push({
+              eventId: makeEventId('evt_err', this.eventSeq),
+              signature: makeSignature(endpointKey, 'semantic_error_envelope', [errKey]),
+              endpointKey,
+              kind: 'semantic_error_envelope',
+              severity: 'CRITICAL',
+              timestamp: now,
+              baselineCohortId: baseline.cohortId,
+              observedCohortId: 'error_200',
+              envelopeDetected: candidate.envKey,
+              routeMovedTo: meta.routeMovedTo ?? null,
+              removedPaths: [],
+              addedPaths: [],
+              typeChanges: [],
+              semanticDetails: {
+                field: candidate.envKey ? `${candidate.envKey}.${errKey}` : errKey,
+                errorValueSummary: typeof errVal === 'string'
+                  ? errVal.slice(0, 80)
+                  : `non-empty ${Array.isArray(errVal) ? 'array' : typeof errVal}`,
+                sampleCount: baseline.sampleCount,
+                belowSampleFloor: false,
+              },
+              sanitizedSample: payload,
+            });
+            return events; // Error envelope completely replaces normal schema — stop further diff noise.
+          }
         }
       }
     }
