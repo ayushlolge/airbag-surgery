@@ -15,7 +15,8 @@
     "test:coverage": "vitest run --no-file-parallelism --coverage",
     "test:watch": "vitest",
     "test:checkout": "vitest run --config demo-checkout/vitest.config.ts",
-    "bench": "tsx scripts/bench.ts"
+    "bench": "tsx scripts/bench.ts",
+    "cli": "tsx src/cli.ts"
   },
   "dependencies": {
     "@fastify/static": "^11.0.0",

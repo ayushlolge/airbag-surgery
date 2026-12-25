@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -138,9 +139,11 @@ export async function createControlPlaneServer(options?: {
   vendorPort?: number;
   staticDistDir?: string;
   persistencePath?: string;
+  adminToken?: string;
 }): Promise<ControlPlaneHandle> {
   loadDotEnvIfPresent(resolve(ROOT_DIR, '.env'));
   const store = options?.persistencePath ? new StatePersistenceStore(options.persistencePath) : null;
+  const adminToken = options?.adminToken ?? process.env.AIRBAG_ADMIN_TOKEN ?? undefined;
 
   const vendor = createVendorServer();
   await vendor.app.listen({ port: options?.vendorPort ?? 0, host: '127.0.0.1' });
@@ -397,11 +400,75 @@ export async function createControlPlaneServer(options?: {
     cleanupSseClients();
   });
 
+  // Optional constant-time Bearer token auth for admin mutating routes when AIRBAG_ADMIN_TOKEN is configured.
+  const requireAdmin = (
+    req: { headers: Record<string, string | string[] | undefined> },
+    reply: { code: (s: number) => { send: (b: unknown) => unknown } }
+  ): boolean => {
+    if (!adminToken) return true;
+    const rawAuth = req.headers.authorization;
+    const header = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
+    if (!header || !header.startsWith('Bearer ')) {
+      reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Valid Bearer admin token required' } });
+      return false;
+    }
+    const provided = Buffer.from(header.slice('Bearer '.length).trim(), 'utf8');
+    const expected = Buffer.from(adminToken, 'utf8');
+    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+      reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Invalid Bearer admin token' } });
+      return false;
+    }
+    return true;
+  };
+
   app.get('/api/health', async () => ({
     ok: true,
     vendorMode: vendor.getMode(),
+    proxyMode: proxy.getMode(),
     llmCallsInHotPath: 0,
   }));
+
+  // Standard Prometheus exposition format for production SRE scraping
+  app.get('/metrics', async (_req, reply) => {
+    const stats = proxy.getTrafficStats();
+    const activeMode = proxy.getMode();
+    const lines = [
+      '# HELP airbag_requests_total Total requests routed through Airbag proxy.',
+      '# TYPE airbag_requests_total counter',
+      `airbag_requests_total{caller_version="v1"} ${stats.v1Requests}`,
+      `airbag_requests_total{caller_version="v2"} ${stats.v2HeaderRequests}`,
+      '# HELP airbag_shimmed_requests_total Requests healed deterministically by Ops DSL shims.',
+      '# TYPE airbag_shimmed_requests_total counter',
+      `airbag_shimmed_requests_total ${stats.shimmedRequests}`,
+      '# HELP airbag_blocked_requests_total Requests blocked by semantic/policy/safety guards.',
+      '# TYPE airbag_blocked_requests_total counter',
+      `airbag_blocked_requests_total ${stats.blockedRequests}`,
+      '# HELP airbag_llm_hot_path_calls_total LLM calls executed in runtime hot path (invariant: 0).',
+      '# TYPE airbag_llm_hot_path_calls_total counter',
+      `airbag_llm_hot_path_calls_total 0`,
+      '# HELP airbag_active_shims Currently active deterministic shim rules.',
+      '# TYPE airbag_active_shims gauge',
+      `airbag_active_shims ${proxy.getAllRules().length}`,
+      '# HELP airbag_retired_shims Retired shim rules inside 14d rollback window.',
+      '# TYPE airbag_retired_shims gauge',
+      `airbag_retired_shims ${proxy.getRetiredRules().length}`,
+      '# HELP airbag_open_issues Deduplicated escalation issues currently tracked.',
+      '# TYPE airbag_open_issues gauge',
+      `airbag_open_issues ${escalationBot.listIssues().length}`,
+      '# HELP airbag_dead_letters Bounded mutation dead-letter audit records.',
+      '# TYPE airbag_dead_letters gauge',
+      `airbag_dead_letters ${proxy.getDeadLetters().length}`,
+      '# HELP airbag_overhead_p99_ms Rolling p99 proxy overhead in milliseconds (excluding upstream RTT).',
+      '# TYPE airbag_overhead_p99_ms gauge',
+      `airbag_overhead_p99_ms ${stats.p99OverheadMs}`,
+      '# HELP airbag_proxy_mode Active proxy operating mode.',
+      '# TYPE airbag_proxy_mode gauge',
+      `airbag_proxy_mode{mode="enforce"} ${activeMode === 'enforce' ? 1 : 0}`,
+      `airbag_proxy_mode{mode="shadow"} ${activeMode === 'shadow' ? 1 : 0}`,
+      '',
+    ];
+    return reply.header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8').send(lines.join('\n'));
+  });
 
   app.get('/api/state', async () => buildSnapshot());
 
@@ -554,6 +621,7 @@ export async function createControlPlaneServer(options?: {
   });
 
   app.post('/api/vendor/mode', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
     const parsed = z.object({ mode: VendorModeSchema }).safeParse(req.body);
     if (!parsed.success) {
       return reply.code(422).send({
@@ -581,6 +649,7 @@ export async function createControlPlaneServer(options?: {
   });
 
   app.post('/api/proxy/mode', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
     const parsed = z.object({ mode: z.enum(['enforce', 'shadow']) }).safeParse(req.body);
     if (!parsed.success) {
       return reply.code(422).send({
@@ -594,7 +663,8 @@ export async function createControlPlaneServer(options?: {
     return { mode: parsed.data.mode, previousMode };
   });
 
-  app.post('/api/surgery/pr1', async (_req, reply) => {
+  app.post('/api/surgery/pr1', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
     const rule = proxy.getActiveRule(ENDPOINT_KEY);
     if (!rule) {
       return reply.code(409).send({
@@ -631,6 +701,7 @@ export async function createControlPlaneServer(options?: {
   });
 
   app.post('/api/surgery/drain', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
     const parsed = z
       .object({
         v1Count: z.number().int().min(0).default(0),
@@ -673,6 +744,7 @@ export async function createControlPlaneServer(options?: {
   });
 
   app.post('/api/surgery/pr2/merge', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
     const parsed = z.object({ prId: z.string().min(1) }).safeParse(req.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'prId required' } });
@@ -701,7 +773,8 @@ export async function createControlPlaneServer(options?: {
     };
   });
 
-  app.post('/api/demo/reset', async () => {
+  app.post('/api/demo/reset', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
     vendor.reset();
     detector.reset();
     detector.seedBaseline(ENDPOINT_KEY, makeSeedSamples(), 200);
