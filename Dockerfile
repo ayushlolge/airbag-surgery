@@ -34,9 +34,11 @@ COPY --from=builder /app/tsconfig.json /app/airbag.policy.yaml ./
 # Initialize a clean local throwaway git repo so SurgeryEngine worktree diffs work with 0 remote tokens.
 RUN mkdir -p /app/.airbag-state /app/.airbag-worktrees /app/shims \
   && printf '.airbag-state\n.airbag-worktrees\nnode_modules\ndist\n' > /app/.gitignore \
+  && git config --system --add safe.directory /app \
   && git init -b main \
   && git -c user.name="Airbag Demo" -c user.email="demo@local" add demo-checkout airbag.policy.yaml tsconfig.json .gitignore \
   && git -c user.name="Airbag Demo" -c user.email="demo@local" commit -m "chore: demo baseline" \
+  && chown node:node /app \
   && chown -R node:node /app/.git /app/.airbag-state /app/.airbag-worktrees /app/shims /app/.gitignore
 
 USER node

@@ -186,13 +186,18 @@ export class SurgeryEngine {
     });
   }
 
-  private hasGitHead(): boolean {
+  private checkGitHead(): { ok: true } | { ok: false; reason: string } {
     try {
       runGit(this.repoRoot, ['rev-parse', '--verify', 'HEAD']);
-      return true;
-    } catch {
-      return false;
+      return { ok: true };
+    } catch (err) {
+      const e = err as { stderr?: string; message?: string };
+      return { ok: false, reason: (e.stderr ?? e.message ?? 'git rev-parse failed').trim() };
     }
+  }
+
+  private hasGitHead(): boolean {
+    return this.checkGitHead().ok;
   }
 
   applyStructuredEdits(workRoot: string, edits: StructuredFileEdit[]): string[] {
@@ -298,7 +303,8 @@ export class SurgeryEngine {
     const worktreeDir = join(this.worktreesRoot, `pr1-${Date.now().toString(36)}`);
     mkdirSync(this.worktreesRoot, { recursive: true });
 
-    const useWorktree = this.hasGitHead();
+    const gitCheck = this.checkGitHead();
+    const useWorktree = gitCheck.ok;
     let workRoot = worktreeDir;
     let pushedToRemote = false;
 
@@ -308,7 +314,7 @@ export class SurgeryEngine {
       if (useWorktree) {
         runGit(this.repoRoot, ['worktree', 'add', '-b', branch, worktreeDir, 'HEAD']);
       } else {
-        throw new Error('Git repository HEAD not initialized yet; run initial commit first');
+        throw new Error(`Git repository unavailable at ${this.repoRoot}: ${gitCheck.reason}`);
       }
 
       const useAstMigration =
