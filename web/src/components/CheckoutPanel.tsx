@@ -106,13 +106,17 @@ export function CheckoutPanel({ snapshot, busy, onPay, onBurst }: Props) {
             }`}
           >
             <div className="outcome-title">
-              {last.blocked
-                ? `BLOCKED · HTTP ${last.status} (${last.headers['x-airbag-blocked-kind'] ?? last.headers['x-airbag-refusal-reason'] ?? 'ANOMALY'})`
-                : last.shimmed
-                  ? `200 OK · AUTO-RECOVERED (0 LLM)`
-                  : last.callerVersion === 'v2'
-                    ? `200 OK · V2 HEADER BYPASS`
-                    : `200 OK · PAYMENT SUCCEEDED`}
+              {last.headers['x-airbag-mode'] === 'shadow'
+                ? last.headers['x-airbag-shadow-would-block']
+                  ? `200 OK · SHADOW (WOULD BLOCK: ${last.headers['x-airbag-shadow-would-block']})`
+                  : `200 OK · SHADOW (WOULD SHIM)`
+                : last.blocked
+                  ? `BLOCKED · HTTP ${last.status} (${last.headers['x-airbag-blocked-kind'] ?? last.headers['x-airbag-refusal-reason'] ?? 'ANOMALY'})`
+                  : last.shimmed
+                    ? `200 OK · AUTO-RECOVERED (0 LLM)`
+                    : last.callerVersion === 'v2'
+                      ? `200 OK · V2 HEADER BYPASS`
+                      : `200 OK · PAYMENT SUCCEEDED`}
             </div>
             {last.blocked ? (
               <>

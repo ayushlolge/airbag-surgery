@@ -81,6 +81,18 @@ export function App() {
 
         <div className="status-pills">
           <span className={`pill ${badge.cls}`}>{badge.label}</span>
+          <button
+            type="button"
+            className={`pill ${snapshot.proxyMode === 'shadow' ? 'pill-amber' : 'pill-green'}`}
+            style={{ cursor: 'pointer' }}
+            aria-pressed={snapshot.proxyMode === 'shadow'}
+            title="Toggle between enforce mode (live shims & blocks) and shadow mode (observe only)"
+            onClick={() =>
+              void runAction(() => api.setProxyMode(snapshot.proxyMode === 'shadow' ? 'enforce' : 'shadow'))
+            }
+          >
+            {snapshot.proxyMode === 'shadow' ? 'SHADOW · OBSERVE ONLY' : 'ENFORCE MODE'}
+          </button>
           <span className="pill pill-blue">
             {snapshot.githubConnected ? 'GITHUB CONNECTED' : 'LOCAL PREVIEW · 0 DOCKER'}
           </span>

@@ -6,6 +6,7 @@ import fastifyStatic from '@fastify/static';
 import { z } from 'zod';
 import { DriftDetector } from '../drift/detector.js';
 import { EscalationBot, type EscalationIssue } from '../escalation/bot.js';
+import { StatePersistenceStore } from '../persistence/store.js';
 import { loadPolicy } from '../policy/loader.js';
 import { PiiTokenizer } from '../policy/tokenizer.js';
 import type { AirbagPolicy } from '../policy/types.js';
@@ -136,8 +137,10 @@ export interface ControlPlaneHandle {
 export async function createControlPlaneServer(options?: {
   vendorPort?: number;
   staticDistDir?: string;
+  persistencePath?: string;
 }): Promise<ControlPlaneHandle> {
   loadDotEnvIfPresent(resolve(ROOT_DIR, '.env'));
+  const store = options?.persistencePath ? new StatePersistenceStore(options.persistencePath) : null;
 
   const vendor = createVendorServer();
   await vendor.app.listen({ port: options?.vendorPort ?? 0, host: '127.0.0.1' });
@@ -258,6 +261,42 @@ export async function createControlPlaneServer(options?: {
     github: githubCfg,
     onEvent: pushEvent,
   });
+
+  const persistNow = () => {
+    if (!store) return;
+    store.save({
+      proxyMode: proxy.getMode(),
+      activeRules: proxy.getAllRules(),
+      retiredRules: proxy.getRetiredRules(),
+      verifiedV2Samples: {
+        [ENDPOINT_KEY]: proxy.getVerifiedV2Samples(ENDPOINT_KEY),
+      },
+      issues: escalationBot.listIssues(),
+      pullRequests: surgery.listPullRequests(),
+    });
+  };
+
+  // Hydrate persisted state on startup if snapshot exists
+  if (store) {
+    const saved = store.load();
+    if (saved) {
+      proxy.setMode(saved.proxyMode);
+      proxy.hydrateState({
+        activeRules: saved.activeRules,
+        retiredRules: saved.retiredRules,
+        verifiedV2Samples: saved.verifiedV2Samples,
+      });
+      escalationBot.hydrateIssues(saved.issues);
+      surgery.hydratePullRequests(saved.pullRequests);
+      pushEvent({
+        id: 'init_restore',
+        timestamp: new Date().toISOString(),
+        level: 'INFO',
+        stage: 'proxy',
+        message: `Restored persisted snapshot (${saved.activeRules.length} shim(s), ${saved.issues.length} issue(s), mode=${saved.proxyMode})`,
+      });
+    }
+  }
 
   const buildSnapshot = (): ControlPlaneSnapshot => {
     const activeRules = proxy.getAllRules();
@@ -455,6 +494,7 @@ export async function createControlPlaneServer(options?: {
       body: parsedBody,
     };
 
+    persistNow();
     broadcastState();
     return reply.code(res.status).send({
       ok: res.status >= 200 && res.status < 300,
@@ -535,6 +575,7 @@ export async function createControlPlaneServer(options?: {
       stage: 'proxy',
       message: `Vendor switched: ${previousMode} -> ${parsed.data.mode}`,
     });
+    persistNow();
     broadcastState();
     return { mode: parsed.data.mode, previousMode };
   });
@@ -548,6 +589,7 @@ export async function createControlPlaneServer(options?: {
     }
     const previousMode = proxy.getMode();
     proxy.setMode(parsed.data.mode);
+    persistNow();
     broadcastState();
     return { mode: parsed.data.mode, previousMode };
   });
@@ -575,6 +617,7 @@ export async function createControlPlaneServer(options?: {
       drainV1Count = Math.max(drainV1Count, 12);
       drainV2Count = Math.max(drainV2Count, 18);
       drainDays = 0;
+      persistNow();
       broadcastState();
       return pr1;
     } catch (err) {
@@ -649,6 +692,7 @@ export async function createControlPlaneServer(options?: {
     }
     const merged = surgery.markPrMerged(parsed.data.prId);
     const retired = proxy.retireRule(ENDPOINT_KEY);
+    persistNow();
     broadcastState();
     return {
       merged: true,
@@ -679,6 +723,7 @@ export async function createControlPlaneServer(options?: {
       stage: 'proxy',
       message: 'Demo reset to Act 0 — 50 USD + 50 JPY healthy baseline seeded (no OpenAPI spec)',
     });
+    persistNow();
     const snap = buildSnapshot();
     broadcastState();
     return snap;
@@ -743,7 +788,10 @@ const isDirectEntry =
 if (isDirectEntry) {
   const port = Number(process.env.PORT ?? 3100);
   const vendorPort = Number(process.env.VENDOR_PORT ?? 4100);
-  const cp = await createControlPlaneServer({ vendorPort });
+  const cp = await createControlPlaneServer({
+    vendorPort,
+    persistencePath: resolve(ROOT_DIR, '.airbag-state/state-snapshot.json'),
+  });
   await cp.app.listen({ port, host: '127.0.0.1' });
   console.log(`\n  Airbag + Surgery Control Plane running at http://127.0.0.1:${port}`);
   console.log(`  Mock Partner Pay Vendor API running at    ${cp.vendor.url}`);

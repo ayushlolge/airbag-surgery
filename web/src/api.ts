@@ -26,6 +26,8 @@ export const api = {
       opts
     ),
   setMode: (mode: VendorMode) => postJson<{ mode: VendorMode; previousMode: VendorMode }>('/api/vendor/mode', { mode }),
+  setProxyMode: (mode: 'enforce' | 'shadow') =>
+    postJson<{ mode: 'enforce' | 'shadow'; previousMode: 'enforce' | 'shadow' }>('/api/proxy/mode', { mode }),
   runPr1: () => postJson<PullRequestRecord>('/api/surgery/pr1'),
   runDrain: (opts: { v1Count: number; v2Count: number; drainDays: number }) =>
     postJson<{ drainCheck: { eligibleForPr2: boolean; reason: string }; pr2?: PullRequestRecord }>(

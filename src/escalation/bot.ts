@@ -208,6 +208,16 @@ export class EscalationBot {
     return { issue, deduplicated: false };
   }
 
+  hydrateIssues(issues: EscalationIssue[]): void {
+    this.issuesBySignature.clear();
+    let maxNum = 0;
+    for (const issue of issues) {
+      this.issuesBySignature.set(issue.signature, issue);
+      if (issue.number > maxNum) maxNum = issue.number;
+    }
+    this.nextIssueNumber = maxNum + 1;
+  }
+
   listIssues(): EscalationIssue[] {
     return [...this.issuesBySignature.values()].sort((a, b) => b.number - a.number);
   }

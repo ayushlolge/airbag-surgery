@@ -276,7 +276,12 @@ export function synthesizeShim(input: {
     const best = candidates[0]!;
     usedAdded.add(best.from);
     matches.push(best);
-    ops.push({ op: 'rename', from: best.from, to: best.to });
+    // Emit move_path for nested dot-paths (e.g. customer.phone -> buyer.mobile), rename for flat keys.
+    if (best.from.includes('.') || best.to.includes('.')) {
+      ops.push({ op: 'move_path', from: best.from, to: best.to });
+    } else {
+      ops.push({ op: 'rename', from: best.from, to: best.to });
+    }
     rationale.push(`Typed match (${best.score}): ${best.from} -> ${best.to} (formatMatch=${best.formatMatch})`);
   }
 
@@ -297,6 +302,19 @@ export function synthesizeShim(input: {
     };
   }
 
+  const hasKeyOrPath = (obj: Record<string, unknown>, keyPath: string): boolean => {
+    if (Object.hasOwn(obj, keyPath)) return true;
+    if (!keyPath.includes('.')) return false;
+    let cur: unknown = obj;
+    for (const seg of keyPath.split('.')) {
+      if (cur === null || typeof cur !== 'object' || Array.isArray(cur) || !Object.hasOwn(cur, seg)) {
+        return false;
+      }
+      cur = (cur as Record<string, unknown>)[seg];
+    }
+    return true;
+  };
+
   const requiredBaselineKeys = Object.keys(baselineCohort.leaves);
   for (const sample of v2Samples) {
     const replay = applyResponseOps(JSON.stringify(sample), ops);
@@ -309,7 +327,7 @@ export function synthesizeShim(input: {
     }
     const transformed = JSON.parse(replay.body) as Record<string, unknown>;
     for (const key of requiredBaselineKeys) {
-      if (!(key in transformed)) {
+      if (!hasKeyOrPath(transformed, key)) {
         return {
           status: 'refused',
           reason: 'replay_failed',

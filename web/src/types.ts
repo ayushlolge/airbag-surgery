@@ -74,6 +74,7 @@ export interface ControlPlaneSnapshot {
     | 'ACT_3_PR2_OPEN'
     | 'ACT_3_SHIM_RETIRED';
   vendorMode: VendorMode;
+  proxyMode: 'enforce' | 'shadow';
   githubConnected: boolean;
   openaiConnected: boolean;
   policySummary: {

@@ -3,6 +3,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -53,11 +54,36 @@ export interface PullRequestRecord {
 export interface SurgeryEngineOptions {
   repoRoot: string;
   checkoutDir?: string;
+  tsconfigName?: string;
+  srcFileNames?: string[];
   worktreesRoot?: string;
   shimRuleStorePath?: string; // tracked in git (default "shims") so PR #2 produces real git deletion diff!
   openai?: { apiKey: string; model: string };
   github?: { token: string; owner: string; repo: string; baseBranch?: string };
   onEvent?: (event: ProxyEvent) => void;
+}
+
+/**
+ * Count real `expect(` assertions inside the target checkout's `tests/` directory
+ * instead of relying on a hardcoded constant.
+ */
+export function countTestAssertions(testsDir: string): number {
+  if (!existsSync(testsDir)) return 0;
+  let total = 0;
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (/\.(test|spec)\.[cm]?[tj]sx?$/.test(entry.name)) {
+        const content = readFileSync(full, 'utf8');
+        const matches = content.match(/\bexpect\s*\(/g);
+        if (matches) total += matches.length;
+      }
+    }
+  };
+  walk(testsDir);
+  return total;
 }
 
 function safeRemoveUnderRoot(targetPath: string, allowedRoot: string): void {
@@ -115,6 +141,8 @@ function scanUntypedBoundaries(srcDir: string): string[] {
 export class SurgeryEngine {
   private readonly repoRoot: string;
   private readonly checkoutDir: string;
+  private readonly tsconfigName: string;
+  private readonly srcFileNames: string[];
   private readonly worktreesRoot: string;
   private readonly shimRuleStorePath: string;
   private readonly openai?: { apiKey: string; model: string };
@@ -127,6 +155,8 @@ export class SurgeryEngine {
   constructor(options: SurgeryEngineOptions) {
     this.repoRoot = resolve(options.repoRoot);
     this.checkoutDir = options.checkoutDir ?? 'demo-checkout';
+    this.tsconfigName = options.tsconfigName ?? 'tsconfig.json';
+    this.srcFileNames = options.srcFileNames ?? ['payment-client.ts', 'checkout-service.ts', 'sms-notifier.ts'];
     this.worktreesRoot = resolve(this.repoRoot, options.worktreesRoot ?? '.airbag-worktrees');
     this.shimRuleStorePath = options.shimRuleStorePath ?? 'shims';
     this.openai = options.openai;
@@ -310,7 +340,8 @@ export class SurgeryEngine {
       const typeEdit = proposal.edits[0]!;
       this.applyStructuredEdits(workRoot, [typeEdit]);
 
-      const tscLocate = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, 'tsconfig.json'));
+      const baselineAssertions = countTestAssertions(join(workRoot, this.checkoutDir, 'tests'));
+      const tscLocate = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
       const errorLines = tscLocate.output
         .split(/\r?\n/)
         .filter((l) => l.includes('error TS'));
@@ -330,7 +361,7 @@ export class SurgeryEngine {
         srcDir,
         this.checkoutDir,
         (p) => readFileSync(p, 'utf8'),
-        ['payment-client.ts', 'checkout-service.ts', 'sms-notifier.ts']
+        this.srcFileNames
       );
       const shimRelPath = `${this.shimRuleStorePath}/${rule.rule_id}.yaml`;
       const shimAbsPath = resolve(workRoot, shimRelPath);
@@ -349,8 +380,8 @@ export class SurgeryEngine {
         passed: false,
         violations: [],
         checkedFiles: [],
-        baselineAssertions: 14,
-        candidateAssertions: 14,
+        baselineAssertions,
+        candidateAssertions: baselineAssertions,
       };
       let tscSummary = '';
 
@@ -407,10 +438,11 @@ export class SurgeryEngine {
         diff = runGit(workRoot, ['diff', '--cached']);
 
         // Stage 5: Deterministic Anti-Gaming Gate
+        const candidateAssertions = countTestAssertions(join(workRoot, this.checkoutDir, 'tests'));
         antiGamingReport = checkDiffAntiGaming({
           unifiedDiff: diff,
-          baselineAssertionCount: 14,
-          candidateAssertionCount: 14,
+          baselineAssertionCount: baselineAssertions,
+          candidateAssertionCount: candidateAssertions,
           allowTestEdits: false,
         });
         if (!antiGamingReport.passed) {
@@ -420,7 +452,7 @@ export class SurgeryEngine {
         }
 
         // Stage 6: Re-run real tsc --noEmit (0 errors in src/ required; stale v1 mocks in tests/ flagged explicitly!)
-        const tscFinal = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, 'tsconfig.json'));
+        const tscFinal = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
         const finalErrorLines = tscFinal.output.split(/\r?\n/).filter((l) => l.includes('error TS'));
         const srcErrors = finalErrorLines.filter((l) => !/[/\\]tests[/\\]/.test(l));
         const staleTestFixtureErrors = finalErrorLines.filter((l) => /[/\\]tests[/\\]/.test(l));
@@ -725,6 +757,16 @@ export class SurgeryEngine {
     if (!found) return null;
     found.status = 'merged';
     return found;
+  }
+
+  hydratePullRequests(prs: PullRequestRecord[]): void {
+    this.pullRequests.length = 0;
+    let maxNum = 0;
+    for (const pr of prs) {
+      this.pullRequests.push(pr);
+      if (pr.number > maxNum) maxNum = pr.number;
+    }
+    this.nextPrNumber = maxNum + 1;
   }
 
   listPullRequests(): PullRequestRecord[] {

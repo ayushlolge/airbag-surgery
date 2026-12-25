@@ -29,6 +29,7 @@ interface NumericSeries {
   nonIntegerCount: number;
 }
 
+const MAX_NUMERIC_SERIES_SAMPLES = 500;
 const ERROR_KEYS = ['error', 'errors', 'err', 'failure'] as const;
 const PHONE_FORMAT_RE = /^\+?[\d(][\d\-\s()]{6,}\d$/;
 const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -232,6 +233,13 @@ export class DriftDetector {
           }
           series.values.push(val);
           if (!Number.isInteger(val)) series.nonIntegerCount++;
+          // Bounded sliding window so long-running processes never leak memory.
+          if (series.values.length > MAX_NUMERIC_SERIES_SAMPLES) {
+            const dropped = series.values.shift()!;
+            if (!Number.isInteger(dropped) && series.nonIntegerCount > 0) {
+              series.nonIntegerCount--;
+            }
+          }
         }
       } else if (typeof val === 'string' && val.length > 0 && val.length <= 40) {
         let seen = epEnums.get(key);

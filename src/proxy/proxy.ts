@@ -729,6 +729,29 @@ export class AirbagProxy {
     this.emit('INFO', 'policy', `Proxy mode set to ${mode.toUpperCase()}`);
   }
 
+  hydrateState(input: {
+    activeRules: CompiledShimRule[];
+    retiredRules: Array<{ rule: CompiledShimRule; retiredAt: string; rollbackUntil: string }>;
+    verifiedV2Samples?: Record<string, Array<Record<string, unknown>>>;
+  }): void {
+    this.activeRules.clear();
+    this.retiredRules.clear();
+    for (const rule of input.activeRules) {
+      this.activeRules.set(rule.endpoint, rule);
+      this.ruleVersions.set(rule.endpoint, Math.max(this.ruleVersions.get(rule.endpoint) ?? 0, rule.version));
+    }
+    for (const entry of input.retiredRules) {
+      this.retiredRules.set(entry.rule.rule_id, entry);
+      this.ruleVersions.set(entry.rule.endpoint, Math.max(this.ruleVersions.get(entry.rule.endpoint) ?? 0, entry.rule.version));
+    }
+    if (input.verifiedV2Samples) {
+      this.verifiedV2Samples.clear();
+      for (const [k, arr] of Object.entries(input.verifiedV2Samples)) {
+        this.verifiedV2Samples.set(k, arr.slice(-20));
+      }
+    }
+  }
+
   getActiveRule(endpointKey: string): CompiledShimRule | null {
     return this.activeRules.get(endpointKey) ?? null;
   }
