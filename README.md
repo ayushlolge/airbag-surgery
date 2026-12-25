@@ -7,15 +7,16 @@
 
 **Live Demo:** https://airbag-surgery-demo.onrender.com *(interactive, read-only policy — may take ~30s to wake on free tier)*
 
-**Zero-downtime runtime API drift absorption via deterministic, non-LLM shims — paired with two-phase, compiler-verified Pull Requests that migrate caller code and safely delete the temporary shim.**
+**Shadow-first, zero-OpenAPI semantic drift & ghost-bug firewall for partner APIs, webhooks, and AI-agent MCP tools — with human-approved 1-click virtual patching and two-phase compiler-verified cleanup PRs.**
 
-- **0 LLM calls** in the runtime hot path (`p50 = 0.23 ms · p99 = 1.06 ms · max = 1.39 ms` steady-state across 500 local requests)
-- **Standalone AI-agent MCP firewall** (`npm run demo:mcp` / `airbag mcp-guard`) — catches silent empty `{}` tool-schema drift before LLMs hallucinate
-- **Generic TypeScript Compiler API Surgery** — works on arbitrary TS repositories, not just the demo fixture
-- **Zero OpenAPI spec required** — learns frozen schema cohorts from live/recorded JSON payloads
-- **HTTP-200 Semantic Ghost-Bug Guard** — catches `49.99 → 4999` (100× scale), `s → ms / µs / ns` epoch jumps, and wrapped `200 { error }` payloads
-- **Two-Phase Safe Shim Retirement** — PR #1 migrates caller code + adds `X-Airbag-Schema-Version: v2`; PR #2 deletes the temporary shim after `0% v1` traffic drains
+- **Shadow-First Semantic Ghost-Bug Guard** — catches `49.99 → 4999` (`100×` unit flips, including nested objects up to depth `6` & `items[].pricing.unit_amount`), `s → ms / µs / ns` epoch jumps, and wrapped `200 { error }` payloads with **zero OpenAPI spec required**
+- **Two Standalone Zero-Dep SDK Guards** — **`airbag mcp-guard`** (stops AI agents hallucinating on silent empty `{}` tool drift) and **`PostHmacWebhookGuard`** (verifies vendor HMAC-SHA256 *before* parsing/shimming)
+- **1-Click Virtual Patching (0 LLM Hot Path)** — human-approved non-Turing 6-op DSL rules (`p50 = 0.23 ms · p99 = 1.06 ms · max = 1.39 ms` steady-state, strictly `0` LLM calls per request)
+- **Polyglot Drift Contract Export** — `GET /api/drift/contracts` & `GET /_airbag/drift-contracts` emit standardized JSON-Schema diffs + agent instructions for Python/Go/Java teams and AI coding agents
+- **Two-Phase Safe Shim Retirement (TypeScript AST)** — PR #1 migrates caller code + adds `X-Airbag-Schema-Version: v2`; PR #2 deletes the temporary shim after `0% v1` traffic drains
 - **Enterprise Ops Ready (Local & Docker)** — tamper-evident SHA-256 audit log, bounded LRU rate limiter, raw-body GitHub webhook receiver, live Policy Editor & Ops UI, non-root `Dockerfile`
+
+> **Current shimming boundary:** Airbag transforms upstream **responses** and allowlisted `404` route moves. Outbound *request* body/query rewriting is intentionally out of scope until validated by pilot demand.
 
 ## Quickstart
 

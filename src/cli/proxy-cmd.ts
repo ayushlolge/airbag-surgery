@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import Fastify, { type FastifyInstance } from 'fastify';
+import { buildDriftContractExport } from '../drift/contract-export.js';
 import { DriftDetector } from '../drift/detector.js';
 import { EscalationBot } from '../escalation/bot.js';
 import { createLogger, formatOverheadHistogramPrometheus, getOrCreateRequestId } from '../observability/logger.js';
@@ -320,6 +321,24 @@ export async function createStandaloneProxyServer(
       return reply.type('text/markdown; charset=utf-8').send(report.markdownSummary);
     }
     return report;
+  });
+
+  app.get('/_airbag/drift-contracts', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
+    const endpoints = Object.keys(policy.endpoints);
+    const rules = [...proxy.getAllRules(), ...proxy.getStagedShadowRules()];
+    const events = proxy.getRecentDriftEvents();
+    return {
+      schemaVersion: '1.0',
+      contracts: endpoints.map((epKey) =>
+        buildDriftContractExport({
+          endpointKey: epKey,
+          baselineCohort: detector.getBaselineCohort(epKey),
+          driftEvents: events,
+          rules,
+        })
+      ),
+    };
   });
 
   app.post('/_airbag/shadow/promote', async (req, reply) => {

@@ -1,11 +1,16 @@
 {
   "name": "airbag-surgery",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "license": "MIT",
-  "description": "Zero-downtime runtime API drift absorption via deterministic non-LLM shims paired with two-phase, compiler-verified Surgery PRs.",
+  "description": "Zero-spec HTTP-200 semantic drift & ghost-bug firewall, standalone MCP/webhook guards, 1-click virtual patching, and two-phase compiler-verified Surgery PRs.",
   "type": "module",
   "bin": {
     "airbag": "./dist/cli/cli.js"
+  },
+  "exports": {
+    ".": "./dist/cli/cli.js",
+    "./mcp-guard": "./dist/cli/sdk/mcp-drift-guard.js",
+    "./webhook-guard": "./dist/cli/sdk/webhook-hook.js"
   },
   "private": true,
   "scripts": {

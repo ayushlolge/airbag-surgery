@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { z } from 'zod';
+import { buildDriftContractExport } from '../drift/contract-export.js';
 import { DriftDetector } from '../drift/detector.js';
 import { EscalationBot, type EscalationIssue } from '../escalation/bot.js';
 import { parseGitHubWebhookEvent, verifyGitHubWebhookSignature } from '../github/webhook-receiver.js';
@@ -537,6 +538,17 @@ export async function createControlPlaneServer(options?: {
       return reply.header('Content-Type', 'text/markdown; charset=utf-8').send(report.markdownSummary);
     }
     return report;
+  });
+
+  // Polyglot Drift Contract Export (JSON-Schema + agent instructions for Python/Go/Java & coding agents)
+  app.get('/api/drift/contracts', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return reply;
+    return buildDriftContractExport({
+      endpointKey: ENDPOINT_KEY,
+      baselineCohort: detector.getBaselineCohort(ENDPOINT_KEY),
+      driftEvents: proxy.getRecentDriftEvents(),
+      rules: [...proxy.getAllRules(), ...proxy.getStagedShadowRules()],
+    });
   });
 
   app.post('/api/shadow/promote', async (req, reply) => {

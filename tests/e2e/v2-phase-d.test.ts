@@ -39,7 +39,7 @@ describe('V2 Phase D — Nested Depth-2 Drift, Container Security Files & MCP Dr
       items: [{ sku: 'A1', qty: 1 }],
     };
 
-    const detector = new DriftDetector();
+    const detector = new DriftDetector({ maxLeafDepth: 2 });
     const cohort = detector.seedBaseline('POST /v1/charge', [v1], 200);
     expect(cohort.leaves['customer.phone']?.format).toBe('e164_phone');
     expect(cohort.leaves['customer.profile.tier']?.type).toBe('string'); // depth 2 flattened

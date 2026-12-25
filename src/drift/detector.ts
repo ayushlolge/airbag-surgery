@@ -19,6 +19,7 @@ export interface DetectorOptions {
   envelopeJaccardThreshold?: number;
   magnitudeRatioThreshold?: number;
   epochYearRange?: [number, number];
+  maxLeafDepth?: number;
   endpointConfigs?: Record<string, EndpointDetectorConfig>;
 }
 
@@ -30,7 +31,8 @@ interface NumericSeries {
 }
 
 const MAX_NUMERIC_SERIES_SAMPLES = 500;
-const MAX_LEAF_DEPTH = 2;
+const DEFAULT_MAX_LEAF_DEPTH = 6;
+const MAX_ARRAY_OBJECT_SAMPLES = 3;
 const ERROR_KEYS = ['error', 'errors', 'err', 'failure'] as const;
 const PHONE_FORMAT_RE = /^\+?[\d(][\d\-\s()]{6,}\d$/;
 const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -99,17 +101,18 @@ function extractLeaves(
   epochYearRange: [number, number],
   prefix = '',
   depth = 0,
-  out: Record<string, LeafSchema> = {}
+  out: Record<string, LeafSchema> = {},
+  maxDepth = DEFAULT_MAX_LEAF_DEPTH
 ): Record<string, LeafSchema> {
   for (const [key, val] of Object.entries(obj)) {
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     const fullPath = prefix ? `${prefix}.${key}` : key;
-    if (isPlainObject(val) && depth < MAX_LEAF_DEPTH) {
+    if (isPlainObject(val) && depth < maxDepth) {
       const childKeys = Object.keys(val).filter(
         (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype'
       );
       if (childKeys.length > 0) {
-        extractLeaves(val, epochYearRange, fullPath, depth + 1, out);
+        extractLeaves(val, epochYearRange, fullPath, depth + 1, out, maxDepth);
         continue;
       }
     }
@@ -124,6 +127,14 @@ function extractLeaves(
       configurable: true,
       writable: true,
     });
+    // Also sample object elements inside arrays (e.g. Stripe/Shopify `items[].pricing.unit_amount`)
+    // while keeping the parent array leaf intact for backward compatibility.
+    if (Array.isArray(val) && depth < maxDepth && val.length > 0) {
+      const sampleObjs = val.slice(0, MAX_ARRAY_OBJECT_SAMPLES).filter(isPlainObject);
+      for (const el of sampleObjs) {
+        extractLeaves(el, epochYearRange, `${fullPath}[]`, depth + 1, out, maxDepth);
+      }
+    }
   }
   return out;
 }
@@ -192,19 +203,27 @@ function collectFlatLeafEntries(
   obj: Record<string, unknown>,
   prefix = '',
   depth = 0,
-  out: Array<[string, unknown]> = []
+  out: Array<[string, unknown]> = [],
+  maxDepth = DEFAULT_MAX_LEAF_DEPTH
 ): Array<[string, unknown]> {
   for (const [k, v] of Object.entries(obj)) {
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     const fullPath = prefix ? `${prefix}.${k}` : k;
-    if (isPlainObject(v) && depth < MAX_LEAF_DEPTH) {
+    if (isPlainObject(v) && depth < maxDepth) {
       const childKeys = Object.keys(v).filter(
         (ck) => ck !== '__proto__' && ck !== 'constructor' && ck !== 'prototype'
       );
       if (childKeys.length > 0) {
-        collectFlatLeafEntries(v, fullPath, depth + 1, out);
+        collectFlatLeafEntries(v, fullPath, depth + 1, out, maxDepth);
         continue;
       }
+    }
+    if (Array.isArray(v) && depth < maxDepth && v.length > 0) {
+      const sampleObjs = v.slice(0, MAX_ARRAY_OBJECT_SAMPLES).filter(isPlainObject);
+      for (const el of sampleObjs) {
+        collectFlatLeafEntries(el, `${fullPath}[]`, depth + 1, out, maxDepth);
+      }
+      if (sampleObjs.length > 0) continue;
     }
     out.push([fullPath, v]);
   }
@@ -216,6 +235,7 @@ export class DriftDetector {
   private readonly envelopeJaccardThreshold: number;
   private readonly defaultMagnitudeRatio: number;
   private readonly defaultEpochYearRange: [number, number];
+  private readonly maxLeafDepth: number;
   private readonly endpointConfigs: Record<string, EndpointDetectorConfig>;
 
   private readonly baselines = new Map<string, SchemaCohort>();
@@ -230,6 +250,7 @@ export class DriftDetector {
     this.envelopeJaccardThreshold = options.envelopeJaccardThreshold ?? 0.65;
     this.defaultMagnitudeRatio = options.magnitudeRatioThreshold ?? 5.0;
     this.defaultEpochYearRange = options.epochYearRange ?? [2020, 2035];
+    this.maxLeafDepth = Math.max(1, Math.min(12, options.maxLeafDepth ?? DEFAULT_MAX_LEAF_DEPTH));
     this.endpointConfigs = options.endpointConfigs ?? {};
   }
 
@@ -273,7 +294,7 @@ export class DriftDetector {
       this.enumBaselines.set(endpointKey, epEnums);
     }
 
-    for (const [key, val] of collectFlatLeafEntries(obj)) {
+    for (const [key, val] of collectFlatLeafEntries(obj, '', 0, [], this.maxLeafDepth)) {
       if (typeof val === 'number' && Number.isFinite(val)) {
         // Epoch baseline tracking
         const epoch = detectEpochUnit(val, cfg.epochYearRange);
@@ -321,7 +342,7 @@ export class DriftDetector {
       throw new Error(`seedBaseline requires at least 1 sample for ${endpointKey}`);
     }
     const cfg = this.getConfig(endpointKey);
-    const leaves = extractLeaves(samples[0]!, cfg.epochYearRange);
+    const leaves = extractLeaves(samples[0]!, cfg.epochYearRange, '', 0, {}, this.maxLeafDepth);
     const fingerprint = computeFingerprint(leaves);
 
     const cohort: SchemaCohort = {
@@ -428,7 +449,7 @@ export class DriftDetector {
       baselineKeys,
       this.envelopeJaccardThreshold
     );
-    const observedLeaves = extractLeaves(unwrapped, cfg.epochYearRange);
+    const observedLeaves = extractLeaves(unwrapped, cfg.epochYearRange, '', 0, {}, this.maxLeafDepth);
     const observedFingerprint = computeFingerprint(observedLeaves);
 
     // Register candidate cohort WITHOUT mutating frozen baseline
@@ -530,7 +551,7 @@ export class DriftDetector {
     const epEnums = this.enumBaselines.get(endpointKey);
 
     const epochDriftedKeys = new Set<string>();
-    for (const [key, val] of collectFlatLeafEntries(unwrapped)) {
+    for (const [key, val] of collectFlatLeafEntries(unwrapped, '', 0, [], this.maxLeafDepth)) {
       const leafKey = key.includes('.') ? key.slice(key.lastIndexOf('.') + 1) : key;
       if (typeof val === 'number' && Number.isFinite(val)) {
         // 4a. Epoch precision jump

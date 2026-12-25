@@ -304,15 +304,23 @@ export function synthesizeShim(input: {
 
   const hasKeyOrPath = (obj: Record<string, unknown>, keyPath: string): boolean => {
     if (Object.hasOwn(obj, keyPath)) return true;
-    if (!keyPath.includes('.')) return false;
-    let cur: unknown = obj;
-    for (const seg of keyPath.split('.')) {
-      if (cur === null || typeof cur !== 'object' || Array.isArray(cur) || !Object.hasOwn(cur, seg)) {
-        return false;
+    if (!keyPath.includes('.') && !keyPath.includes('[]')) return false;
+    const walk = (node: unknown, segments: string[], idx: number): boolean => {
+      if (idx >= segments.length) return true;
+      const seg = segments[idx]!;
+      if (node === null || typeof node !== 'object' || Array.isArray(node)) return false;
+      if (seg.endsWith('[]')) {
+        const arrKey = seg.slice(0, -2);
+        if (!Object.hasOwn(node, arrKey)) return false;
+        const arrVal = (node as Record<string, unknown>)[arrKey];
+        if (!Array.isArray(arrVal)) return false;
+        if (idx === segments.length - 1) return true;
+        return arrVal.some((item) => walk(item, segments, idx + 1));
       }
-      cur = (cur as Record<string, unknown>)[seg];
-    }
-    return true;
+      if (!Object.hasOwn(node, seg)) return false;
+      return walk((node as Record<string, unknown>)[seg], segments, idx + 1);
+    };
+    return walk(obj, keyPath.split('.'), 0);
   };
 
   const requiredBaselineKeys = Object.keys(baselineCohort.leaves);

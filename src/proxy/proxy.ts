@@ -112,6 +112,7 @@ export class AirbagProxy {
   private readonly recentV2Samples = new Map<string, Array<Record<string, unknown>>>();
   private readonly verifiedV2Samples = new Map<string, Array<Record<string, unknown>>>();
   private readonly deadLetters: DeadLetterRecord[] = [];
+  private readonly recentDriftEvents: DriftEvent[] = [];
   private readonly overheadSamples: number[] = [];
   private readonly driftSignatureCounts = new Map<string, number>();
   private shadowWouldShimCount = 0;
@@ -444,6 +445,10 @@ export class AirbagProxy {
         statusCode: upstreamRes.status,
         routeMovedTo: routeMovedTo ?? activeRule?.route_rewrite?.to_path ?? null,
       });
+      for (const ev of driftEvents) {
+        this.recentDriftEvents.push(ev);
+        if (this.recentDriftEvents.length > 50) this.recentDriftEvents.shift();
+      }
 
       // Check for ANY CRITICAL semantic ghost bug immediately
       const criticalSemantic = driftEvents.find(
@@ -1090,6 +1095,10 @@ export class AirbagProxy {
     return [...this.deadLetters];
   }
 
+  getRecentDriftEvents(): DriftEvent[] {
+    return [...this.recentDriftEvents];
+  }
+
   resetTrafficCounters(): void {
     this.totalRequests = 0;
     this.v1Requests = 0;
@@ -1114,6 +1123,7 @@ export class AirbagProxy {
     this.shadowBlockedSignatures.clear();
     this.shadowEndpointCounts.clear();
     this.deadLetters.length = 0;
+    this.recentDriftEvents.length = 0;
     this.resetTrafficCounters();
   }
 }

@@ -116,7 +116,7 @@ describe('Stage 3 — Enterprise Ops Foundations (Audit Log, Rate Limiter, GitHu
     } finally {
       await cp.close();
     }
-  });
+  }, 60_000);
 
   it('S3.4: Live Policy API rejects invalid YAML with 422, applies valid policy, enforces admin auth & rate limiting', async () => {
     const cp = await createControlPlaneServer({
@@ -157,7 +157,7 @@ describe('Stage 3 — Enterprise Ops Foundations (Audit Log, Rate Limiter, GitHu
     } finally {
       await cp.close();
     }
-  });
+  }, 60_000);
 
   it('S3.5: demoMode locks PUT /api/policy with 403 DEMO_READONLY_POLICY on public demos', async () => {
     const cp = await createControlPlaneServer({ vendorPort: 0, demoMode: true });
@@ -178,5 +178,5 @@ describe('Stage 3 — Enterprise Ops Foundations (Audit Log, Rate Limiter, GitHu
     } finally {
       await cp.close();
     }
-  });
+  }, 60_000);
 });

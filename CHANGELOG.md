@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased — Wedge B: Standalone McpDriftGuard
+## Unreleased — Deep Nesting, Array-of-Objects & Drift Contract Exports
+- Extended `DriftDetector` to configurable `maxLeafDepth` (default `6`) and array-of-objects element sampling (`items[].pricing.unit_amount`) for real Stripe/Shopify/ERP payloads.
+- Added standardized polyglot Drift Contract export (`src/drift/contract-export.ts`, `GET /api/drift/contracts`, `GET /_airbag/drift-contracts`) for Python/Go/Java teams and AI coding agents.
+- Added package subpath exports (`./mcp-guard`, `./webhook-guard`), bumped version to `2.1.0`, and aligned CLI path docs below (`./dist/cli/cli.js`).
+- Reframed README around Shadow-First Semantic Drift & Ghost-Bug Detection, MCP/Webhook Guards, and 1-Click Virtual Patching.
+
+## [2.1.0] — 2026-12-25
 - Upgraded `McpDriftGuard` (`src/sdk/mcp-drift-guard.ts`) with `observeResult()`, `wrapToolHandler()`, `exportSnapshot()`/`hydrateSnapshot()`, LRU touch, and `expectedArgKeys` drift hints.
 - Added zero-dependency MCP JSON-RPC `stdio` firewall (`src/sdk/mcp-stdio-proxy.ts`) registered as `airbag mcp-guard -- <cmd>` (pure JSON-RPC `stdout`, structured alerts on `stderr`, `--shadow`, `--min-healthy`, `--threshold`).
 - Added runnable demo (`npm run demo:mcp`, `examples/mock-mcp-server.ts`, `scripts/demo-mcp-drift.ts`), Claude/Cursor setup guide (`docs/MCP-DRIFT-GUARD.md`), and E2E suite (`tests/e2e/mcp-drift-wedge.test.ts`).
@@ -20,7 +26,7 @@
 - Extended `DriftDetector` baseline recording and semantic guards (magnitude, epoch, enum) to depth-2 nested plain objects.
 - Upgraded standalone `airbag proxy` CLI with `--state`, `--seed`, `--admin-token` (constant-time Bearer auth on `/_airbag/metrics` & `/_airbag/shadow-report`), and `onEscalation` webhook/GitHub alerts.
 - Surfaced outbound alert webhook delivery failures in `EscalationBot` and pruned bounded timestamp history.
-- Added `tsconfig.build.json`, `npm run build:cli`, and `bin.airbag` entrypoint (`dist/app/src/cli.js`).
+- Added `tsconfig.build.json`, `npm run build:cli`, and `bin.airbag` entrypoint (`./dist/cli/cli.js`).
 
 ## V2 (`7d655b9`)
 - Baseline cohort + stratum stats persistence across restarts (`DriftDetector.exportState` / `hydrateState`).
