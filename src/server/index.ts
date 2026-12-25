@@ -225,6 +225,9 @@ export async function createControlPlaneServer(options?: {
     github: githubCfg
       ? { token: githubCfg.token, owner: githubCfg.owner, repo: githubCfg.repo }
       : undefined,
+    alertWebhook: process.env.ALERT_WEBHOOK_URL
+      ? { webhookUrl: process.env.ALERT_WEBHOOK_URL }
+      : undefined,
   });
 
   let lastResponse: ControlPlaneSnapshot['lastResponse'] = null;
@@ -276,6 +279,7 @@ export async function createControlPlaneServer(options?: {
       },
       issues: escalationBot.listIssues(),
       pullRequests: surgery.listPullRequests(),
+      detectorState: detector.exportState(),
     });
   };
 
@@ -291,6 +295,9 @@ export async function createControlPlaneServer(options?: {
       });
       escalationBot.hydrateIssues(saved.issues);
       surgery.hydratePullRequests(saved.pullRequests);
+      if (saved.detectorState) {
+        detector.hydrateState(saved.detectorState);
+      }
       pushEvent({
         id: 'init_restore',
         timestamp: new Date().toISOString(),
@@ -468,6 +475,15 @@ export async function createControlPlaneServer(options?: {
       '',
     ];
     return reply.header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8').send(lines.join('\n'));
+  });
+
+  app.get('/api/shadow/report', async (req, reply) => {
+    const query = (req.query ?? {}) as { format?: string };
+    const report = proxy.getShadowReport();
+    if (query.format === 'markdown') {
+      return reply.header('Content-Type', 'text/markdown; charset=utf-8').send(report.markdownSummary);
+    }
+    return report;
   });
 
   app.get('/api/state', async () => buildSnapshot());

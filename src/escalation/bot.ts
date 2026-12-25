@@ -1,6 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import type { DriftEvent } from '../drift/types.js';
 import type { DeadLetterRecord } from '../proxy/types.js';
+import { sendAlertWebhook, type AlertWebhookOptions } from './webhook-notifier.js';
 
 export interface EscalationIssue {
   issueId: string;
@@ -27,6 +28,7 @@ export interface EscalationBotOptions {
     owner: string;
     repo: string;
   };
+  alertWebhook?: AlertWebhookOptions;
 }
 
 /**
@@ -44,6 +46,7 @@ export function escapeUntrustedMarkdown(text: string): string {
 export class EscalationBot {
   private readonly maxHourlyIssuesPerEndpoint: number;
   private readonly github?: { token: string; owner: string; repo: string };
+  private readonly alertWebhook?: AlertWebhookOptions;
   private readonly octokit?: Octokit;
   private readonly issuesBySignature = new Map<string, EscalationIssue>();
   private readonly endpointIssueTimestamps = new Map<string, number[]>();
@@ -52,6 +55,7 @@ export class EscalationBot {
   constructor(options: EscalationBotOptions = {}) {
     this.maxHourlyIssuesPerEndpoint = options.maxHourlyIssuesPerEndpoint ?? 5;
     this.github = options.github;
+    this.alertWebhook = options.alertWebhook;
     if (options.github) {
       this.octokit = new Octokit({ auth: options.github.token });
     }
@@ -204,6 +208,18 @@ export class EscalationBot {
     const history = this.endpointIssueTimestamps.get(drift.endpointKey) ?? [];
     history.push(nowMs);
     this.endpointIssueTimestamps.set(drift.endpointKey, history);
+
+    // Send outbound alert webhook ONLY on newly created issues (never on deduplicated repeats!)
+    if (this.alertWebhook) {
+      await sendAlertWebhook(this.alertWebhook, {
+        issueNumber: issue.number,
+        title: issue.title,
+        severity: issue.severity,
+        endpointKey: issue.endpointKey,
+        reason: escapeUntrustedMarkdown(reason),
+        url: issue.url,
+      });
+    }
 
     return { issue, deduplicated: false };
   }

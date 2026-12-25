@@ -628,6 +628,60 @@ export class DriftDetector {
     };
   }
 
+  exportState(): {
+    baselines: SchemaCohort[];
+    numericStats: Array<{ key: string; values: number[]; nonIntegerCount: number }>;
+    epochBaselines: Array<{ endpoint: string; entries: Array<[string, EpochUnit]> }>;
+    enumBaselines: Array<{ endpoint: string; entries: Array<[string, string[]]> }>;
+  } {
+    return {
+      baselines: [...this.baselines.values()],
+      numericStats: [...this.numericStats.entries()].map(([key, series]) => ({
+        key,
+        values: [...series.values],
+        nonIntegerCount: series.nonIntegerCount,
+      })),
+      epochBaselines: [...this.epochBaselines.entries()].map(([endpoint, map]) => ({
+        endpoint,
+        entries: [...map.entries()],
+      })),
+      enumBaselines: [...this.enumBaselines.entries()].map(([endpoint, map]) => ({
+        endpoint,
+        entries: [...map.entries()].map(([field, set]) => [field, [...set]]),
+      })),
+    };
+  }
+
+  hydrateState(state: {
+    baselines: SchemaCohort[];
+    numericStats: Array<{ key: string; values: number[]; nonIntegerCount: number }>;
+    epochBaselines: Array<{ endpoint: string; entries: Array<[string, EpochUnit]> }>;
+    enumBaselines: Array<{ endpoint: string; entries: Array<[string, string[]]> }>;
+  }): void {
+    this.reset();
+    for (const cohort of state.baselines) {
+      this.baselines.set(cohort.endpointKey, cohort);
+      const map = new Map<string, SchemaCohort>();
+      map.set(cohort.fingerprint, cohort);
+      this.cohorts.set(cohort.endpointKey, map);
+    }
+    for (const s of state.numericStats) {
+      this.numericStats.set(s.key, {
+        values: s.values.slice(-MAX_NUMERIC_SERIES_SAMPLES),
+        nonIntegerCount: s.nonIntegerCount,
+      });
+    }
+    for (const ep of state.epochBaselines) {
+      this.epochBaselines.set(ep.endpoint, new Map(ep.entries));
+    }
+    for (const ep of state.enumBaselines) {
+      this.enumBaselines.set(
+        ep.endpoint,
+        new Map(ep.entries.map(([field, vals]) => [field, new Set(vals)]))
+      );
+    }
+  }
+
   reset(): void {
     this.baselines.clear();
     this.cohorts.clear();

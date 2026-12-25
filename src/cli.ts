@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createStandaloneProxyServer, parseProxyCliArgs } from './cli/proxy-cmd.js';
 import { loadPolicy } from './policy/loader.js';
 import { checkDiffAntiGaming } from './surgery/anti-gaming.js';
 
@@ -53,6 +54,7 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
       'Commands:',
       '  check-policy [file]      Validate airbag.policy.yaml schema (default: airbag.policy.yaml)',
       '  audit-diff <diff-file>   Run deterministic Anti-Gaming Gate against a unified git diff',
+      '  proxy --upstream <url>   Start standalone Airbag proxy (--policy, --port, --host, --shadow)',
       '  help                     Show this help message',
     ].join('\n'),
   };
@@ -60,7 +62,47 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
 
 const isDirect = process.argv[1] !== undefined && resolve(process.argv[1]).endsWith('cli.ts');
 if (isDirect) {
-  const res = runCli(process.argv.slice(2));
-  console.log(res.output);
-  process.exit(res.exitCode);
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'proxy') {
+    const rest = argv.slice(1);
+    if (rest.includes('--help') || rest.includes('-h')) {
+      console.log(
+        [
+          'Usage: airbag proxy --upstream <origin> [options]',
+          '',
+          'Options:',
+          '  --policy <file>      Path to airbag.policy.yaml (default: airbag.policy.yaml)',
+          '  --upstream <origin>  Upstream origin URL (must be in policy upstream_allowlist)',
+          '  --port <number>      Listen port (default: 8080)',
+          '  --host <address>     Bind address (default: 127.0.0.1)',
+          '  --shadow             Start in observe-only shadow mode',
+          '  --allow-loopback     Allow loopback origins explicitly listed in upstream_allowlist',
+          '  --help, -h           Show this help message',
+        ].join('\n')
+      );
+      process.exit(0);
+    }
+    const parsed = parseProxyCliArgs(rest);
+    if (!parsed.ok) {
+      console.error(`FAIL: ${parsed.error}`);
+      process.exit(2);
+    }
+    const server = await createStandaloneProxyServer(parsed.args);
+    console.log(
+      `Airbag standalone proxy (${server.proxy.getMode()}) listening at ${server.url} -> ${parsed.args.upstreamUrl}`
+    );
+    console.log(`  health: ${server.url}/_airbag/health`);
+    console.log(`  metrics: ${server.url}/_airbag/metrics`);
+    console.log(`  shadow report: ${server.url}/_airbag/shadow-report`);
+    const stop = async () => {
+      await server.app.close();
+      process.exit(0);
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  } else {
+    const res = runCli(argv);
+    console.log(res.output);
+    process.exit(res.exitCode);
+  }
 }

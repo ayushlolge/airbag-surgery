@@ -102,6 +102,11 @@ export class AirbagProxy {
   private readonly verifiedV2Samples = new Map<string, Array<Record<string, unknown>>>();
   private readonly deadLetters: DeadLetterRecord[] = [];
   private readonly overheadSamples: number[] = [];
+  private readonly driftSignatureCounts = new Map<string, number>();
+  private shadowWouldShimCount = 0;
+  private shadowWouldBlockCount = 0;
+  private readonly shadowBlockedSignatures = new Map<string, number>();
+  private readonly shadowEndpointCounts = new Map<string, number>();
 
   private eventSeq = 0;
   private totalRequests = 0;
@@ -437,6 +442,14 @@ export class AirbagProxy {
 
       if (criticalSemantic) {
         if (this.mode === 'shadow') {
+          this.shadowWouldBlockCount++;
+          const sigKey = `${canonicalKey}:${criticalSemantic.kind}`;
+          if (this.shadowBlockedSignatures.has(sigKey) || this.shadowBlockedSignatures.size < 200) {
+            this.shadowBlockedSignatures.set(sigKey, (this.shadowBlockedSignatures.get(sigKey) ?? 0) + 1);
+          }
+          if (this.shadowEndpointCounts.has(canonicalKey) || this.shadowEndpointCounts.size < 200) {
+            this.shadowEndpointCounts.set(canonicalKey, (this.shadowEndpointCounts.get(canonicalKey) ?? 0) + 1);
+          }
           this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
           this.emit('WARN', 'detector', `[SHADOW] Would BLOCK ${criticalSemantic.kind} on ${canonicalKey} — live response passed through untouched`);
           const overheadMs = preFetchMs + (performance.now() - tPost);
@@ -515,6 +528,33 @@ export class AirbagProxy {
       const structural = driftEvents.find((e) => e.kind === 'structural_drift' || e.kind === 'route_moved');
       if (structural && !activeRule) {
         this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
+        const quorumRequired = epPolicy?.min_drift_occurrences ?? 1;
+        const seenCount = (this.driftSignatureCounts.get(structural.signature) ?? 0) + 1;
+        this.driftSignatureCounts.set(structural.signature, seenCount);
+
+        // Canary quorum damping: avoid thrashing shims on 1-off stray responses during rolling deploys.
+        if (seenCount < quorumRequired) {
+          this.emit(
+            'WARN',
+            'detector',
+            `Drift observed on ${canonicalKey} (quorum ${seenCount}/${quorumRequired}) — holding shim activation`
+          );
+          const overheadMs = preFetchMs + (performance.now() - tPost);
+          this.recordOverhead(overheadMs);
+          responseHeaders['x-airbag-quorum'] = `${seenCount}/${quorumRequired}`;
+          return {
+            status: upstreamRes.status,
+            headers: responseHeaders,
+            body: rawBody,
+            shimmed: false,
+            blocked: false,
+            ruleId: null,
+            overheadMs,
+            callerVersion: 'v1',
+            driftEvents,
+          };
+        }
+
         const baseline = this.detector.getBaselineCohort(canonicalKey);
         if (baseline) {
           this.emit('WARN', 'detector', `Upstream drift detected on ${canonicalKey} (envelope=${structural.envelopeDetected ?? 'none'}, route=${structural.routeMovedTo ?? 'same'})`);
@@ -591,6 +631,10 @@ export class AirbagProxy {
     const ruleToApply = this.activeRules.get(canonicalKey) ?? null;
     if (ruleToApply && upstreamRes.status >= 200 && upstreamRes.status < 300) {
       if (this.mode === 'shadow') {
+        this.shadowWouldShimCount++;
+        if (this.shadowEndpointCounts.has(canonicalKey) || this.shadowEndpointCounts.size < 200) {
+          this.shadowEndpointCounts.set(canonicalKey, (this.shadowEndpointCounts.get(canonicalKey) ?? 0) + 1);
+        }
         responseHeaders['x-airbag-mode'] = 'shadow';
         responseHeaders['x-airbag-shadow-rule'] = ruleToApply.rule_id;
         const overheadMs = preFetchMs + (performance.now() - tPost);
@@ -720,6 +764,54 @@ export class AirbagProxy {
     };
   }
 
+  getShadowReport(): {
+    generatedAt: string;
+    mode: 'enforce' | 'shadow';
+    totalObserved: number;
+    wouldShimCount: number;
+    wouldBlockCount: number;
+    topDriftedEndpoints: Array<{ endpoint: string; count: number }>;
+    proposedRules: Array<{ rule_id: string; endpoint: string; opsCount: number }>;
+    blockedSignatures: Array<{ signature: string; count: number }>;
+    markdownSummary: string;
+  } {
+    const topDriftedEndpoints = [...this.shadowEndpointCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([endpoint, count]) => ({ endpoint, count }));
+    const blockedSignatures = [...this.shadowBlockedSignatures.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 20)
+      .map(([signature, count]) => ({ signature, count }));
+    const proposedRules = this.getAllRules().map((r) => ({
+      rule_id: r.rule_id,
+      endpoint: r.endpoint,
+      opsCount: r.response_ops.length,
+    }));
+    const lines = [
+      `## Airbag Shadow Pilot Report`,
+      `- Mode: \`${this.mode}\``,
+      `- Total requests observed: **${this.totalRequests}**`,
+      `- Would auto-shim: **${this.shadowWouldShimCount}**`,
+      `- Would block (semantic/safety): **${this.shadowWouldBlockCount}**`,
+      `- Proposed shim rules: **${proposedRules.length}**`,
+      ...(blockedSignatures.length > 0
+        ? [`### Blocked Signatures`, ...blockedSignatures.map((b) => `- \`${b.signature}\`: ${b.count}`)]
+        : []),
+    ];
+    return {
+      generatedAt: new Date().toISOString(),
+      mode: this.mode,
+      totalObserved: this.totalRequests,
+      wouldShimCount: this.shadowWouldShimCount,
+      wouldBlockCount: this.shadowWouldBlockCount,
+      topDriftedEndpoints,
+      proposedRules,
+      blockedSignatures,
+      markdownSummary: lines.join('\n'),
+    };
+  }
+
   getMode(): 'enforce' | 'shadow' {
     return this.mode;
   }
@@ -839,6 +931,11 @@ export class AirbagProxy {
     this.ruleVersions.clear();
     this.recentV2Samples.clear();
     this.verifiedV2Samples.clear();
+    this.driftSignatureCounts.clear();
+    this.shadowWouldShimCount = 0;
+    this.shadowWouldBlockCount = 0;
+    this.shadowBlockedSignatures.clear();
+    this.shadowEndpointCounts.clear();
     this.deadLetters.length = 0;
     this.resetTrafficCounters();
   }

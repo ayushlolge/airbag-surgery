@@ -38,6 +38,7 @@ const DrainGateSchema = z
 const EndpointPolicySchema = z.object({
   kind: z.enum(['read', 'mutation']),
   idempotency_header: z.string().min(1).optional(),
+  min_drift_occurrences: z.number().int().min(1).max(100).optional(),
   stratify_by: z.array(z.string().min(1)).default([]),
   known_route_aliases: z.array(z.string().startsWith('/')).default([]),
   safe_to_auto_shim: z.array(z.string().min(1)).default([]),

@@ -19,6 +19,7 @@ export interface DrainGatePolicy {
 export interface EndpointPolicy {
   kind: EndpointKind;
   idempotency_header?: string;
+  min_drift_occurrences?: number; // Canary quorum damping (default 1)
   stratify_by: string[];
   known_route_aliases: string[];
   safe_to_auto_shim: string[];

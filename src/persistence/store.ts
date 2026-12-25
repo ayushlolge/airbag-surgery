@@ -1,8 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import type { DriftDetector } from '../drift/detector.js';
 import type { EscalationIssue } from '../escalation/bot.js';
 import type { CompiledShimRule } from '../shim/dsl.js';
 import type { PullRequestRecord } from '../surgery/engine.js';
+
+export type PersistedDetectorState = ReturnType<DriftDetector['exportState']>;
 
 export interface PersistedStateSnapshot {
   version: 1;
@@ -13,6 +16,7 @@ export interface PersistedStateSnapshot {
   verifiedV2Samples: Record<string, Array<Record<string, unknown>>>;
   issues: EscalationIssue[];
   pullRequests: PullRequestRecord[];
+  detectorState?: PersistedDetectorState;
 }
 
 export class StatePersistenceStore {
@@ -51,6 +55,7 @@ export class StatePersistenceStore {
           raw.verifiedV2Samples && typeof raw.verifiedV2Samples === 'object' ? raw.verifiedV2Samples : {},
         issues: Array.isArray(raw.issues) ? raw.issues : [],
         pullRequests: Array.isArray(raw.pullRequests) ? raw.pullRequests : [],
+        detectorState: raw.detectorState,
       };
     } catch {
       return null;
