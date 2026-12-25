@@ -92,11 +92,11 @@ async function main(): Promise<void> {
     typeChanges: [],
     sanitizedSample: { amount: 4999, currency: 'USD' },
   };
-  const issue1 = await bot.escalate({ drift: driftEvent, reason: 'Live E2E 100x money bug probe' });
-  const issue2 = await bot.escalate({ drift: driftEvent, reason: 'Live E2E 100x money bug probe (dedup check)' });
-  console.log(`Issue check: mode=${issue1.mode} url=${issue1.url} occurrences=${issue2.occurrences}`);
-  if (issue2.occurrences !== 2) {
-    throw new Error(`Expected deduplicated occurrences=2, got ${issue2.occurrences}`);
+  const res1 = await bot.escalate({ drift: driftEvent, reason: 'Live E2E 100x money bug probe' });
+  const res2 = await bot.escalate({ drift: driftEvent, reason: 'Live E2E 100x money bug probe (dedup check)' });
+  console.log(`Issue check: mode=${res1.issue.mode} url=${res1.issue.url} occurrences=${res2.issue.occurrences} deduplicated=${res2.deduplicated}`);
+  if (res2.issue.occurrences !== 2 || !res2.deduplicated) {
+    throw new Error(`Expected deduplicated occurrences=2, got ${res2.issue.occurrences}`);
   }
 
   // 2. Synthesize deterministic rule for structural migration
