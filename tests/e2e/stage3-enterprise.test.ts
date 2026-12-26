@@ -89,6 +89,7 @@ describe('Stage 3 — Enterprise Ops Foundations (Audit Log, Rate Limiter, GitHu
           number: drainData.pr2!.number,
           merged: true,
           head: { ref: drainData.pr2!.branch },
+          base: { ref: process.env.GITHUB_BASE_BRANCH ?? 'main' },
           merged_by: { login: 'release-engineer' },
         },
       });

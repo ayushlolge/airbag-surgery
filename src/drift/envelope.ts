@@ -20,9 +20,10 @@ export function detectEnvelopeUnwrap(
   payload: Record<string, unknown>,
   baselineKeys: string[],
   jaccardThreshold = 0.65
-): { envelopeKey: string | null; unwrapped: Record<string, unknown>; jaccard: number } {
+): { envelopeKey: string | null; envelopePath: string[]; unwrapped: Record<string, unknown>; jaccard: number } {
   let current: Record<string, unknown> = payload;
   let firstEnvelopeKey: string | null = null;
+  const envelopePath: string[] = [];
   let bestJaccard = 0;
 
   // Iterative single-key peel up to depth 3
@@ -33,6 +34,7 @@ export function detectEnvelopeUnwrap(
       const inner = current[onlyKey];
       if ((COMMON_ENVELOPES as readonly string[]).includes(onlyKey) && isPlainObject(inner)) {
         if (!firstEnvelopeKey) firstEnvelopeKey = onlyKey;
+        envelopePath.push(onlyKey);
         bestJaccard = Math.max(bestJaccard, jaccardSimilarity(Object.keys(inner), baselineKeys));
         current = inner;
         continue;
@@ -42,7 +44,7 @@ export function detectEnvelopeUnwrap(
   }
 
   if (firstEnvelopeKey && bestJaccard >= jaccardThreshold) {
-    return { envelopeKey: firstEnvelopeKey, unwrapped: current, jaccard: bestJaccard };
+    return { envelopeKey: firstEnvelopeKey, envelopePath, unwrapped: current, jaccard: bestJaccard };
   }
 
   // Reset before checking meta-sibling wrappers (e.g. { meta: {...}, data: {...} })
@@ -63,6 +65,7 @@ export function detectEnvelopeUnwrap(
 
   return {
     envelopeKey: siblingEnvelopeKey,
+    envelopePath: siblingEnvelopeKey ? [siblingEnvelopeKey] : [],
     unwrapped: siblingEnvelopeKey ? siblingUnwrapped : payload,
     jaccard: siblingEnvelopeKey ? siblingBestJaccard : bestJaccard,
   };

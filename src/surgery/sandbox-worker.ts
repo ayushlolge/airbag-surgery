@@ -19,6 +19,8 @@ interface CheckoutModule {
   ) => Promise<{ chargeId: string; amount: number; phone: string; status: string }>;
 }
 
+let lastNonce = '';
+
 function emitResult(nonce: string, passed: boolean, output: string): void {
   console.log(`${nonce}:${JSON.stringify({ passed, output })}`);
 }
@@ -27,6 +29,7 @@ async function main(): Promise<void> {
   const rawInput = readFileSync(0, 'utf8');
   const req = JSON.parse(rawInput) as WorkerRequest;
   const nonce = typeof req.nonce === 'string' ? req.nonce : '';
+  lastNonce = nonce;
 
   const mod = (await import(`${pathToFileURL(req.serviceFile).href}?t=${Date.now()}`)) as CheckoutModule;
 
@@ -86,11 +89,10 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.log(
-    JSON.stringify({
-      passed: false,
-      output: `Contract replay error: ${err instanceof Error ? err.message : String(err)}`,
-    })
+  emitResult(
+    lastNonce,
+    false,
+    `Contract replay error: ${err instanceof Error ? err.message : String(err)}`
   );
   process.exitCode = 1;
 });

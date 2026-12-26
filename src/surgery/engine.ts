@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -11,6 +12,27 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export class SurgeryInProgressError extends Error {
+  readonly code = 'SURGERY_IN_PROGRESS' as const;
+
+  constructor(message = 'A Surgery operation is already in progress') {
+    super(message);
+    this.name = 'SurgeryInProgressError';
+  }
+}
+
+export class SurgeryCancelledError extends Error {
+  readonly code = 'SURGERY_CANCELLED' as const;
+
+  constructor(message = 'Surgery operation was cancelled') {
+    super(message);
+    this.name = 'SurgeryCancelledError';
+  }
+}
 import { Octokit } from '@octokit/rest';
 import { stringify as stringifyYaml } from 'yaml';
 import { PiiTokenizer } from '../policy/tokenizer.js';
@@ -101,16 +123,15 @@ function safeRemoveUnderRoot(targetPath: string, allowedRoot: string): void {
   rmSync(resolvedTarget, { recursive: true, force: true });
 }
 
-function runTscCheck(repoRoot: string, tsconfigPath: string): { passed: boolean; output: string } {
+async function runTscCheck(repoRoot: string, tsconfigPath: string): Promise<{ passed: boolean; output: string }> {
   const localTsc = resolve(repoRoot, 'node_modules/typescript/bin/tsc');
   const bundledTsc = resolve(dirname(fileURLToPath(import.meta.url)), '../../node_modules/typescript/bin/tsc');
   const tscEntry = existsSync(localTsc) ? localTsc : bundledTsc;
   try {
-    execFileSync(process.execPath, ['--max-old-space-size=192', tscEntry, '-p', tsconfigPath, '--noEmit'], {
+    await execFileAsync(process.execPath, ['--max-old-space-size=192', tscEntry, '-p', tsconfigPath, '--noEmit'], {
       cwd: repoRoot,
       env: buildSanitizedChildEnv(process.env),
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 45000,
     });
     return { passed: true, output: 'tsc --noEmit exited 0 (0 errors)' };
@@ -121,13 +142,19 @@ function runTscCheck(repoRoot: string, tsconfigPath: string): { passed: boolean;
   }
 }
 
-function runGit(cwd: string, args: string[]): string {
-  return execFileSync('git', args, {
+async function runGit(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, {
     cwd,
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 20000,
   });
+  return stdout;
+}
+
+function assertNotCancelled(isCancelled?: () => boolean): void {
+  if (isCancelled?.()) {
+    throw new SurgeryCancelledError();
+  }
 }
 
 function scanUntypedBoundaries(srcDir: string): string[] {
@@ -160,6 +187,7 @@ export class SurgeryEngine {
   private readonly pullRequests: PullRequestRecord[] = [];
   private nextPrNumber = 1;
   private eventSeq = 0;
+  private inFlightOperation = false;
 
   constructor(options: SurgeryEngineOptions) {
     this.repoRoot = resolve(options.repoRoot);
@@ -186,9 +214,9 @@ export class SurgeryEngine {
     });
   }
 
-  private checkGitHead(): { ok: true } | { ok: false; reason: string } {
+  private async checkGitHead(): Promise<{ ok: true } | { ok: false; reason: string }> {
     try {
-      runGit(this.repoRoot, ['rev-parse', '--verify', 'HEAD']);
+      await runGit(this.repoRoot, ['rev-parse', '--verify', 'HEAD']);
       return { ok: true };
     } catch (err) {
       const e = err as { stderr?: string; message?: string };
@@ -196,8 +224,8 @@ export class SurgeryEngine {
     }
   }
 
-  private hasGitHead(): boolean {
-    return this.checkGitHead().ok;
+  private async hasGitHead(): Promise<boolean> {
+    return (await this.checkGitHead()).ok;
   }
 
   applyStructuredEdits(workRoot: string, edits: StructuredFileEdit[]): string[] {
@@ -231,12 +259,15 @@ export class SurgeryEngine {
           throw new Error(`Resolved symlink target escapes ${this.checkoutDir}/src: ${realTarget}`);
         }
       }
-      const original = readFileSync(absPath, 'utf8').replace(/\r\n/g, '\n');
+      const rawOriginal = readFileSync(absPath, 'utf8');
+      const eol = rawOriginal.includes('\r\n') ? '\r\n' : '\n';
+      const original = rawOriginal.replace(/\r\n/g, '\n');
       const anchor = edit.startAnchor.replace(/\r\n/g, '\n');
       if (!original.includes(anchor)) {
         throw new Error(`Anchor not found in ${edit.file} for symbol ${edit.symbol}`);
       }
-      const updated = original.replace(anchor, edit.replacement.replace(/\r\n/g, '\n'));
+      const updatedLf = original.replace(anchor, edit.replacement.replace(/\r\n/g, '\n'));
+      const updated = eol === '\r\n' ? updatedLf.replace(/\n/g, '\r\n') : updatedLf;
       writeFileSync(absPath, updated, 'utf8');
       touched.add(edit.file);
     }
@@ -294,28 +325,40 @@ export class SurgeryEngine {
   async runPr1Migration(input: {
     rule: CompiledShimRule;
     v2Sample: Record<string, unknown>;
+    isCancelled?: () => boolean;
   }): Promise<PullRequestRecord> {
-    const { rule, v2Sample } = input;
+    if (this.inFlightOperation) {
+      throw new SurgeryInProgressError('Surgery PR #1 cannot start while another Surgery operation is in progress');
+    }
+    this.inFlightOperation = true;
+    const { rule, v2Sample, isCancelled } = input;
     const prNumber = this.nextPrNumber++;
-    const runNonce = Date.now().toString(36).slice(-4);
+    const runNonce = randomBytes(6).toString('hex');
     const branch = `airbag/surgery-pr1-${rule.rule_id}-${runNonce}`;
     const baseBranch = this.github?.baseBranch ?? 'main';
-    const worktreeDir = join(this.worktreesRoot, `pr1-${Date.now().toString(36)}`);
+    const worktreeDir = join(this.worktreesRoot, `pr1-${runNonce}`);
     mkdirSync(this.worktreesRoot, { recursive: true });
 
-    const gitCheck = this.checkGitHead();
-    const useWorktree = gitCheck.ok;
+    let useWorktree = false;
+    let createdWorktree = false;
+    let createdBranch = false;
     let workRoot = worktreeDir;
     let pushedToRemote = false;
 
     this.emit('SURGERY', 'surgery', `Starting Surgery PR #${prNumber} in isolated git worktree (${branch})`);
 
     try {
-      if (useWorktree) {
-        runGit(this.repoRoot, ['worktree', 'add', '-b', branch, worktreeDir, 'HEAD']);
+      assertNotCancelled(isCancelled);
+      const gitCheck = await this.checkGitHead();
+      useWorktree = gitCheck.ok;
+      if (gitCheck.ok) {
+        await runGit(this.repoRoot, ['worktree', 'add', '-b', branch, worktreeDir, 'HEAD']);
+        createdWorktree = true;
+        createdBranch = true;
       } else {
         throw new Error(`Git repository unavailable at ${this.repoRoot}: ${gitCheck.reason}`);
       }
+      assertNotCancelled(isCancelled);
 
       const useAstMigration =
         this.migrationStrategy === 'ast' ||
@@ -346,8 +389,8 @@ export class SurgeryEngine {
         mkdirSync(resolve(shimAbsPath, '..'), { recursive: true });
         writeFileSync(shimAbsPath, stringifyYaml(rule), 'utf8');
 
-        runGit(workRoot, ['add', '-A', this.checkoutDir, this.shimRuleStorePath]);
-        const diff = runGit(workRoot, ['diff', '--cached']);
+        await runGit(workRoot, ['add', '-A', this.checkoutDir, this.shimRuleStorePath]);
+        const diff = await runGit(workRoot, ['diff', '--cached']);
 
         const candidateAssertions = countTestAssertions(join(workRoot, this.checkoutDir, 'tests'));
         const antiGamingReport = checkDiffAntiGaming({
@@ -363,7 +406,7 @@ export class SurgeryEngine {
           throw new Error(`Anti-Gaming Gate REJECTED AST PR #1: ${detail}`);
         }
 
-        const tscFinal = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
+        const tscFinal = await runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
         const finalErrorLines = tscFinal.output.split(/\r?\n/).filter((l) => l.includes('error TS'));
         if (!tscFinal.passed && finalErrorLines.length === 0) {
           throw new Error(`Post-patch tsc --noEmit FAILED:\n${tscFinal.output}`);
@@ -407,14 +450,16 @@ export class SurgeryEngine {
         let mode: 'github' | 'local' = 'local';
         let url = `#pr-${prNumber}`;
         let actualNumber = prNumber;
+        assertNotCancelled(isCancelled);
         if (this.github) {
           try {
-            runGit(workRoot, [
+            await runGit(workRoot, [
               '-c', 'user.name=Airbag Surgery Bot',
               '-c', 'user.email=airbag@local',
               'commit', '-m', title,
             ]);
-            runGit(workRoot, ['push', 'origin', `HEAD:${branch}`]);
+            assertNotCancelled(isCancelled);
+            await runGit(workRoot, ['push', 'origin', `HEAD:${branch}`]);
             pushedToRemote = true;
             const octokit = new Octokit({ auth: this.github.token });
             const pr = await octokit.pulls.create({
@@ -462,6 +507,7 @@ export class SurgeryEngine {
           },
           createdAt: new Date().toISOString(),
         };
+        assertNotCancelled(isCancelled);
         this.pullRequests.push(astRecord);
         return astRecord;
       }
@@ -472,7 +518,7 @@ export class SurgeryEngine {
       this.applyStructuredEdits(workRoot, [typeEdit]);
 
       const baselineAssertions = countTestAssertions(join(workRoot, this.checkoutDir, 'tests'));
-      const tscLocate = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
+      const tscLocate = await runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
       const errorLines = tscLocate.output
         .split(/\r?\n/)
         .filter((l) => l.includes('error TS'));
@@ -523,7 +569,7 @@ export class SurgeryEngine {
           for (const [rel, content] of snapshotOriginals.entries()) {
             writeFileSync(resolve(workRoot, rel), content, 'utf8');
           }
-          runGit(workRoot, ['reset', 'HEAD']);
+          await runGit(workRoot, ['reset', 'HEAD']);
           this.emit('SURGERY', 'surgery', `Self-healing retry ${attempt}/${maxRetries} feeding diagnostics back to patcher`);
         }
 
@@ -565,8 +611,8 @@ export class SurgeryEngine {
         mkdirSync(resolve(shimAbsPath, '..'), { recursive: true });
         writeFileSync(shimAbsPath, stringifyYaml(rule), 'utf8');
 
-        runGit(workRoot, ['add', '-A', this.checkoutDir, this.shimRuleStorePath]);
-        diff = runGit(workRoot, ['diff', '--cached']);
+        await runGit(workRoot, ['add', '-A', this.checkoutDir, this.shimRuleStorePath]);
+        diff = await runGit(workRoot, ['diff', '--cached']);
 
         // Stage 5: Deterministic Anti-Gaming Gate
         const candidateAssertions = countTestAssertions(join(workRoot, this.checkoutDir, 'tests'));
@@ -583,7 +629,7 @@ export class SurgeryEngine {
         }
 
         // Stage 6: Re-run real tsc --noEmit (0 errors in src/ required; non-TS failures like timeout/OOM fail closed!)
-        const tscFinal = runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
+        const tscFinal = await runTscCheck(this.repoRoot, join(workRoot, this.checkoutDir, this.tsconfigName));
         const finalErrorLines = tscFinal.output.split(/\r?\n/).filter((l) => l.includes('error TS'));
         if (!tscFinal.passed && finalErrorLines.length === 0) {
           retryFeedback = `tsc process failed:\n${tscFinal.output}`;
@@ -643,14 +689,16 @@ export class SurgeryEngine {
       let url = `#pr-${prNumber}`;
       let actualNumber = prNumber;
 
+      assertNotCancelled(isCancelled);
       if (this.github) {
         try {
-          runGit(workRoot, [
+          await runGit(workRoot, [
             '-c', 'user.name=Airbag Surgery Bot',
             '-c', 'user.email=airbag@local',
             'commit', '-m', title,
           ]);
-          runGit(workRoot, ['push', 'origin', `HEAD:${branch}`]);
+          assertNotCancelled(isCancelled);
+          await runGit(workRoot, ['push', 'origin', `HEAD:${branch}`]);
           pushedToRemote = true;
           const octokit = new Octokit({ auth: this.github.token });
           const pr = await octokit.pulls.create({
@@ -698,22 +746,27 @@ export class SurgeryEngine {
         },
         createdAt: new Date().toISOString(),
       };
+      assertNotCancelled(isCancelled);
       this.pullRequests.push(record);
       return record;
     } finally {
-      if (useWorktree && existsSync(worktreeDir)) {
-        try {
-          runGit(this.repoRoot, ['worktree', 'remove', '--force', worktreeDir]);
-        } catch {
-          safeRemoveUnderRoot(worktreeDir, this.worktreesRoot);
-        }
-        if (!pushedToRemote) {
+      try {
+        if (createdWorktree && existsSync(worktreeDir)) {
           try {
-            runGit(this.repoRoot, ['branch', '-D', branch]);
+            await runGit(this.repoRoot, ['worktree', 'remove', '--force', worktreeDir]);
+          } catch {
+            safeRemoveUnderRoot(worktreeDir, this.worktreesRoot);
+          }
+        }
+        if (createdBranch && !pushedToRemote) {
+          try {
+            await runGit(this.repoRoot, ['branch', '-D', branch]);
           } catch {
             // Ignore if branch was already removed
           }
         }
+      } finally {
+        this.inFlightOperation = false;
       }
     }
   }
@@ -758,10 +811,15 @@ export class SurgeryEngine {
     rule: CompiledShimRule;
     pr1: PullRequestRecord;
     drainDaysElapsed?: number;
+    isCancelled?: () => boolean;
   }): Promise<PullRequestRecord> {
-    const { rule, drainDaysElapsed = rule.expires_after_zero_v1_days } = input;
+    if (this.inFlightOperation) {
+      throw new SurgeryInProgressError('Surgery PR #2 cannot start while another Surgery operation is in progress');
+    }
+    this.inFlightOperation = true;
+    const { rule, drainDaysElapsed = rule.expires_after_zero_v1_days, isCancelled } = input;
     const prNumber = this.nextPrNumber++;
-    const runNonce = Date.now().toString(36).slice(-4);
+    const runNonce = randomBytes(6).toString('hex');
     const branch = `airbag/surgery-pr2-delete-${rule.rule_id}-${runNonce}`;
     const baseBranch = this.github?.baseBranch ?? 'main';
     const shimRelPath = `${this.shimRuleStorePath}/${rule.rule_id}.yaml`;
@@ -785,28 +843,36 @@ export class SurgeryEngine {
     let actualNumber = prNumber;
     let pushedToRemote = false;
 
-    const worktreeDir = join(this.worktreesRoot, `pr2-${Date.now().toString(36)}`);
+    const worktreeDir = join(this.worktreesRoot, `pr2-${runNonce}`);
     mkdirSync(this.worktreesRoot, { recursive: true });
-    const useWorktree = this.hasGitHead();
+    let useWorktree = false;
+    let createdWorktree = false;
+    let createdBranch = false;
 
     try {
+      assertNotCancelled(isCancelled);
+      useWorktree = await this.hasGitHead();
       if (useWorktree) {
-        runGit(this.repoRoot, ['worktree', 'add', '-b', branch, worktreeDir, 'HEAD']);
+        await runGit(this.repoRoot, ['worktree', 'add', '-b', branch, worktreeDir, 'HEAD']);
+        createdWorktree = true;
+        createdBranch = true;
         const shimAbs = resolve(worktreeDir, shimRelPath);
         mkdirSync(resolve(shimAbs, '..'), { recursive: true });
         writeFileSync(shimAbs, shimYaml, 'utf8');
-        runGit(worktreeDir, ['add', shimRelPath]);
-        const statusOut = runGit(worktreeDir, ['status', '--porcelain']).trim();
+        await runGit(worktreeDir, ['add', shimRelPath]);
+        const statusOut = (await runGit(worktreeDir, ['status', '--porcelain'])).trim();
         if (statusOut.length > 0) {
-          runGit(worktreeDir, ['-c', 'user.name=Airbag Surgery Bot', '-c', 'user.email=airbag@local', 'commit', '-m', 'chore: snapshot tracked shim from PR #1']);
+          await runGit(worktreeDir, ['-c', 'user.name=Airbag Surgery Bot', '-c', 'user.email=airbag@local', 'commit', '-m', 'chore: snapshot tracked shim from PR #1']);
         }
-        runGit(worktreeDir, ['rm', shimRelPath]);
-        diff = runGit(worktreeDir, ['diff', '--cached']);
+        await runGit(worktreeDir, ['rm', shimRelPath]);
+        diff = await runGit(worktreeDir, ['diff', '--cached']);
 
+        assertNotCancelled(isCancelled);
         if (this.github) {
           try {
-            runGit(worktreeDir, ['-c', 'user.name=Airbag Surgery Bot', '-c', 'user.email=airbag@local', 'commit', '-m', title]);
-            runGit(worktreeDir, ['push', 'origin', `HEAD:${branch}`]);
+            await runGit(worktreeDir, ['-c', 'user.name=Airbag Surgery Bot', '-c', 'user.email=airbag@local', 'commit', '-m', title]);
+            assertNotCancelled(isCancelled);
+            await runGit(worktreeDir, ['push', 'origin', `HEAD:${branch}`]);
             pushedToRemote = true;
             const octokit = new Octokit({ auth: this.github.token });
             const pr = await octokit.pulls.create({
@@ -833,20 +899,25 @@ export class SurgeryEngine {
         const deletedLines = shimYaml.trimEnd().split('\n').map((l) => `-${l}`).join('\n');
         diff = `diff --git a/${shimRelPath} b/${shimRelPath}\ndeleted file mode 100644\n--- a/${shimRelPath}\n+++ /dev/null\n@@ -1,${shimYaml.trimEnd().split('\n').length} +0,0 @@\n${deletedLines}\n`;
       }
+      assertNotCancelled(isCancelled);
     } finally {
-      if (useWorktree && existsSync(worktreeDir)) {
-        try {
-          runGit(this.repoRoot, ['worktree', 'remove', '--force', worktreeDir]);
-        } catch {
-          safeRemoveUnderRoot(worktreeDir, this.worktreesRoot);
-        }
-        if (!pushedToRemote) {
+      try {
+        if (createdWorktree && existsSync(worktreeDir)) {
           try {
-            runGit(this.repoRoot, ['branch', '-D', branch]);
+            await runGit(this.repoRoot, ['worktree', 'remove', '--force', worktreeDir]);
+          } catch {
+            safeRemoveUnderRoot(worktreeDir, this.worktreesRoot);
+          }
+        }
+        if (createdBranch && !pushedToRemote) {
+          try {
+            await runGit(this.repoRoot, ['branch', '-D', branch]);
           } catch {
             // Ignore
           }
         }
+      } finally {
+        this.inFlightOperation = false;
       }
     }
 

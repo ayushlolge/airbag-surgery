@@ -64,26 +64,33 @@ export function OpsPanel({ snapshot, busy, onPromoteRule }: OpsPanelProps) {
     }
   };
 
+  const policyLocked = Boolean(snapshot.publicDemoReadonlyPolicy || snapshot.adminAuthRequired);
   const staged = snapshot.stagedRules ?? [];
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(0, 1fr))', gap: 16 }}>
-      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ margin: 0, fontSize: 15 }}>Staged Shadow Rules ({staged.length})</h2>
+    <div className="ops-grid">
+      <section className="card">
+        <div className="card-header">
+          <div>
+            <div className="step-kicker">Shadow Staging &amp; Rules</div>
+            <h2 className="card-heading">Staged Shadow Rules ({staged.length})</h2>
+            <p className="card-sub">Rules learned while in Shadow mode stay staged here until promoted</p>
+          </div>
           <span className={`pill ${snapshot.proxyMode === 'shadow' ? 'pill-amber' : 'pill-green'}`}>
             {snapshot.proxyMode.toUpperCase()}
           </span>
         </div>
+
         {staged.length === 0 ? (
-          <div style={{ opacity: 0.78, fontSize: 13 }}>
-            No unpromoted shadow rules. Trigger structural drift in SHADOW mode to stage a rule for review before enforcing.
+          <div className="plan-sub">
+            No unpromoted shadow rules. Toggle <strong>Enforce Mode</strong> off in the top bar to observe drift in Shadow
+            mode before enforcing.
           </div>
         ) : (
           staged.map((rule) => (
-            <div key={rule.rule_id} style={{ border: '1px solid #334155', borderRadius: 8, padding: 12 }}>
+            <div key={rule.rule_id} className="plan-box">
               <div style={{ fontWeight: 600, fontSize: 13 }}>{rule.endpoint} — <code>{rule.rule_id}</code></div>
-              <pre style={{ fontSize: 11, margin: '8px 0', overflowX: 'auto', opacity: 0.9 }}>
+              <pre className="code-pre" style={{ margin: '4px 0' }}>
                 {JSON.stringify(rule.response_ops, null, 2)}
               </pre>
               <button
@@ -98,36 +105,60 @@ export function OpsPanel({ snapshot, busy, onPromoteRule }: OpsPanelProps) {
           ))
         )}
 
-        <hr style={{ border: 'none', borderTop: '1px solid #1e293b', margin: '4px 0' }} />
+        <hr style={{ border: 'none', borderTop: '1px solid #232f48', margin: '4px 0' }} />
 
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-          <label htmlFor="policy-yaml-editor" style={{ fontWeight: 600, fontSize: 15 }}>
-            Live Policy Editor (<code>airbag.policy.yaml</code>)
-          </label>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div>
+            <label htmlFor="policy-yaml-editor" style={{ fontWeight: 700, fontSize: 14, display: 'block' }}>
+              Live Policy Editor (<code>airbag.policy.yaml</code>)
+            </label>
+            <span className="card-sub">Controls which fields Airbag may auto-heal vs. block</span>
+          </div>
           <button
             type="button"
             className="btn-secondary"
-            disabled={busy}
+            disabled={busy || policyLocked}
+            title={
+              snapshot.adminAuthRequired
+                ? 'Policy editing requires Bearer AIRBAG_ADMIN_TOKEN via API.'
+                : snapshot.publicDemoReadonlyPolicy
+                  ? 'Policy editing is locked on the shared public demo.'
+                  : undefined
+            }
             onClick={() => void handleSavePolicy()}
           >
-            Validate &amp; Apply Policy
+            {snapshot.adminAuthRequired
+              ? 'Admin Token Required'
+              : snapshot.publicDemoReadonlyPolicy
+                ? 'Policy Locked (Demo)'
+                : 'Validate & Apply Policy'}
           </button>
         </div>
+
+        {policyLocked && (
+          <div style={{ fontSize: 12.5, color: '#ffb95f' }}>
+            {snapshot.adminAuthRequired
+              ? 'Protected mode: policy edits require Authorization: Bearer AIRBAG_ADMIN_TOKEN.'
+              : 'Shared demo mode: policy editing is read-only unless AIRBAG_ADMIN_TOKEN is configured.'}
+          </div>
+        )}
+
         <textarea
           id="policy-yaml-editor"
           value={policyYaml}
+          readOnly={policyLocked}
           onChange={(e) => {
             setPolicyYaml(e.target.value);
             setPolicyDirty(true);
           }}
-          rows={14}
+          rows={18}
           spellCheck={false}
           style={{
             width: '100%',
             fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
             fontSize: 12,
-            background: '#0f172a',
-            color: '#e2e8f0',
+            background: '#090f1b',
+            color: '#dfe2f0',
             border: '1px solid #334155',
             borderRadius: 8,
             padding: 10,
@@ -138,16 +169,20 @@ export function OpsPanel({ snapshot, busy, onPromoteRule }: OpsPanelProps) {
           <div
             role="status"
             aria-live="polite"
-            style={{ fontSize: 13, fontWeight: 600, color: policyMsg.ok ? '#86efac' : '#fca5a5' }}
+            style={{ fontSize: 13, fontWeight: 600, color: policyMsg.ok ? '#4edea3' : '#ff8a80' }}
           >
             {policyMsg.text}
           </div>
         )}
       </section>
 
-      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ margin: 0, fontSize: 15 }}>Tamper-Evident Audit Log</h2>
+      <section className="card">
+        <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <div className="step-kicker">Compliance &amp; Integrity</div>
+            <h2 className="card-heading">Tamper-Evident Audit Log</h2>
+            <p className="card-sub">SHA-256 hash chain persists across demo resets for full accountability</p>
+          </div>
           <span className={`pill ${auditError ? 'pill-red' : audit?.integrity.valid ? 'pill-green' : 'pill-red'}`}>
             {auditError
               ? 'ERROR'
@@ -158,39 +193,41 @@ export function OpsPanel({ snapshot, busy, onPromoteRule }: OpsPanelProps) {
                 : 'LOADING'}
           </span>
         </div>
+
         {auditError && (
-          <div role="alert" style={{ fontSize: 13, color: '#fca5a5', fontWeight: 600 }}>
+          <div role="alert" style={{ fontSize: 13, color: '#ff8a80', fontWeight: 600 }}>
             {auditError}
           </div>
         )}
-        <div style={{ overflowX: 'auto', maxHeight: 480, overflowY: 'auto' }}>
-          <table aria-label="Audit log entries" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+
+        <div style={{ overflowX: 'auto', maxHeight: 540, overflowY: 'auto' }}>
+          <table className="audit-table" aria-label="Audit log entries">
             <thead>
-              <tr style={{ textAlign: 'left', borderBottom: '1px solid #334155', opacity: 0.85 }}>
-                <th scope="col" style={{ padding: '6px 4px' }}>#</th>
-                <th scope="col" style={{ padding: '6px 4px' }}>Action</th>
-                <th scope="col" style={{ padding: '6px 4px' }}>Target</th>
-                <th scope="col" style={{ padding: '6px 4px' }}>Outcome</th>
-                <th scope="col" style={{ padding: '6px 4px' }}>Hash</th>
+              <tr style={{ textAlign: 'left', borderBottom: '1px solid #2b3448', color: '#a4b0cc' }}>
+                <th scope="col" style={{ padding: '6px 6px' }}>#</th>
+                <th scope="col" style={{ padding: '6px 6px' }}>Action</th>
+                <th scope="col" style={{ padding: '6px 6px' }}>Target</th>
+                <th scope="col" style={{ padding: '6px 6px' }}>Outcome</th>
+                <th scope="col" style={{ padding: '6px 6px' }}>Hash</th>
               </tr>
             </thead>
             <tbody>
               {(audit?.entries ?? []).length === 0 ? (
                 <tr>
-                  <td colSpan={5} style={{ padding: 12, opacity: 0.78 }}>
+                  <td colSpan={5} style={{ padding: 12, color: '#a4b0cc' }}>
                     No audit entries recorded yet. Mode switches, policy edits, shadow promotions, and PR #2 merges appear here.
                   </td>
                 </tr>
               ) : (
                 (audit?.entries ?? []).map((e) => (
-                  <tr key={e.seq} style={{ borderBottom: '1px solid #1e293b' }}>
-                    <td style={{ padding: '6px 4px' }}>{e.seq}</td>
-                    <td style={{ padding: '6px 4px' }}><code>{e.action}</code></td>
-                    <td style={{ padding: '6px 4px', wordBreak: 'break-word' }}>{e.target}</td>
-                    <td style={{ padding: '6px 4px', color: e.outcome === 'allowed' ? '#86efac' : '#fca5a5' }}>
+                  <tr key={e.seq} style={{ borderBottom: '1px solid #1c253b' }}>
+                    <td className="tabular-nums" style={{ padding: '6px 6px' }}>{e.seq}</td>
+                    <td style={{ padding: '6px 6px' }}><code>{e.action}</code></td>
+                    <td style={{ padding: '6px 6px', overflowWrap: 'anywhere' }}>{e.target}</td>
+                    <td style={{ padding: '6px 6px', color: e.outcome === 'allowed' ? '#4edea3' : '#ff8a80' }}>
                       {e.outcome}
                     </td>
-                    <td style={{ padding: '6px 4px', fontFamily: 'monospace', opacity: 0.85 }}>
+                    <td className="tabular-nums" style={{ padding: '6px 6px', fontFamily: 'monospace', color: '#a4b0cc' }}>
                       {e.hash.slice(0, 10)}
                     </td>
                   </tr>

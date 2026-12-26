@@ -68,6 +68,7 @@ export interface DriftEvent {
   baselineCohortId: string;
   observedCohortId: string;
   envelopeDetected: string | null;
+  envelopeChain?: string[];
   routeMovedTo: string | null;
   removedPaths: LeafSchema[];
   addedPaths: LeafSchema[];

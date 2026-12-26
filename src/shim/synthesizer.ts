@@ -215,18 +215,21 @@ export function synthesizeShim(input: {
     rationale.push(`Route rewrite allowlisted: ${drift.endpointKey} -> ${drift.routeMovedTo}`);
   }
 
-  // 4. Validate envelope unwrap if detected
+  // 4. Validate envelope unwrap if detected (emit one op per peeled layer for nested envelopes)
   if (drift.envelopeDetected) {
-    const envCheck = checkEnvelopeUnwrapAllowed(policy, drift.endpointKey, drift.envelopeDetected);
-    if (!envCheck.allowed) {
-      return {
-        status: 'refused',
-        reason: 'policy_denied',
-        details: `Envelope unwrap "${drift.envelopeDetected}" not allowlisted in airbag.policy.yaml`,
-      };
+    const chain = drift.envelopeChain && drift.envelopeChain.length > 0 ? drift.envelopeChain : [drift.envelopeDetected];
+    for (const envKey of chain) {
+      const envCheck = checkEnvelopeUnwrapAllowed(policy, drift.endpointKey, envKey);
+      if (!envCheck.allowed) {
+        return {
+          status: 'refused',
+          reason: 'policy_denied',
+          details: `Envelope unwrap "${envKey}" not allowlisted in airbag.policy.yaml`,
+        };
+      }
+      ops.push({ op: 'unwrap', from: envKey });
     }
-    ops.push({ op: 'unwrap', from: drift.envelopeDetected });
-    rationale.push(`Envelope unwrap allowlisted: envelope_unwrap:${drift.envelopeDetected}`);
+    rationale.push(`Envelope unwrap allowlisted: ${chain.map((k) => `envelope_unwrap:${k}`).join(' -> ')}`);
   }
 
   // 5. Check allowlist BEFORE ambiguity margin check (exact spec gate order!)

@@ -100,7 +100,7 @@ describe('Neon Pack — Deep Nesting (depth 6), Array-of-Objects & Polyglot Drif
       });
       await fetch(`${url}/api/checkout/pay`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: auth,
         body: JSON.stringify({ amount: 49.99, currency: 'USD' }),
       });
       const res = await fetch(`${url}/api/drift/contracts`, { headers: auth });

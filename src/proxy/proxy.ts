@@ -5,7 +5,7 @@ import { isRouteAliasAllowed, resolveCanonicalEndpointKey } from '../policy/load
 import { checkUpstreamUrlAllowed } from '../policy/ssrf.js';
 import { PiiTokenizer, stripSensitiveHeaders } from '../policy/tokenizer.js';
 import type { AirbagPolicy } from '../policy/types.js';
-import { applyResponseOps, parseJsonLosslessCheck, type CompiledShimRule } from '../shim/dsl.js';
+import { applyResponseOps, isSafeRoutePath, parseJsonLosslessCheck, type CompiledShimRule } from '../shim/dsl.js';
 import { synthesizeShim, type SynthesisResult } from '../shim/synthesizer.js';
 import type { DeadLetterRecord, ProxyEvent, ProxyForwardResult, TrafficStats } from './types.js';
 
@@ -200,7 +200,31 @@ export class AirbagProxy {
     const isMutation = MUTATION_METHODS.has(method);
     this.totalRequests++;
 
-    // 1. SSRF Validation on initial target URL
+    // 1. Reject CRLF / control chars / malformed route paths BEFORE new URL() strips them (BUG-SS-20).
+    if (!isSafeRoutePath(req.path)) {
+      const overheadMs = performance.now() - t0;
+      this.recordOverhead(overheadMs);
+      this.blockedRequests++;
+      this.emit('BLOCK', 'policy', `Invalid/injected path rejected before SSRF check`);
+      return {
+        status: 403,
+        headers: { 'content-type': 'application/json', 'x-airbag-no-retry': 'true' },
+        body: JSON.stringify({
+          error: {
+            code: 'SSRF_BLOCKED',
+            message: 'Target path rejected (invalid or control characters)',
+          },
+        }),
+        shimmed: false,
+        blocked: true,
+        ruleId: null,
+        overheadMs,
+        callerVersion: 'v1',
+        driftEvents: [],
+      };
+    }
+
+    // 1b. SSRF Validation on initial target URL
     const initialTarget = `${this.upstreamBaseUrl}${req.path}`;
     const ssrf = checkUpstreamUrlAllowed(this.policy, initialTarget, {
       allowLoopbackFromAllowlist: this.allowLoopbackFromAllowlist,
@@ -266,7 +290,7 @@ export class AirbagProxy {
     const preFetchMs = performance.now() - t0;
 
     // 3. Single forward attempt with timeout (never auto-retry mutations on non-404 responses!)
-    let upstreamUrl = `${this.upstreamBaseUrl}${outgoingPath}`;
+    let upstreamUrl = new URL(`${this.upstreamBaseUrl}${outgoingPath}`).href;
     let upstreamRes = await this.fetchImpl(upstreamUrl, {
       method,
       headers: forwardHeaders,
@@ -279,7 +303,7 @@ export class AirbagProxy {
     // Allowlisted 404 route-move inspection: safe because 404 guarantees the mutation did NOT execute on the old path.
     if (upstreamRes.status === 404) {
       const movedHeader = upstreamRes.headers.get('x-vendor-new-path');
-      if (movedHeader && isRouteAliasAllowed(this.policy, canonicalKey, movedHeader)) {
+      if (movedHeader && isSafeRoutePath(movedHeader) && isRouteAliasAllowed(this.policy, canonicalKey, movedHeader)) {
         const qIdx = req.path.indexOf('?');
         const querySuffix = qIdx !== -1 && !movedHeader.includes('?') ? req.path.slice(qIdx) : '';
         const movedUrl = `${this.upstreamBaseUrl}${movedHeader}${querySuffix}`;
@@ -419,14 +443,44 @@ export class AirbagProxy {
     if (lossless.hasDuplicateKeys) {
       const overheadMs = preFetchMs + (performance.now() - tPost);
       this.recordOverhead(overheadMs);
-      responseHeaders['x-airbag-bypass'] = 'duplicate-key';
-      this.emit('WARN', 'proxy', `Duplicate JSON key detected on ${canonicalKey}; passed through unchanged`);
+      if (this.mode === 'shadow') {
+        this.shadowWouldBlockCount++;
+        const sigKey = `${canonicalKey}:duplicate_key`;
+        if (this.shadowBlockedSignatures.has(sigKey) || this.shadowBlockedSignatures.size < 200) {
+          this.shadowBlockedSignatures.set(sigKey, (this.shadowBlockedSignatures.get(sigKey) ?? 0) + 1);
+        }
+        responseHeaders['x-airbag-mode'] = 'shadow';
+        responseHeaders['x-airbag-shadow-would-block'] = 'duplicate_key';
+        this.emit('WARN', 'proxy', `[SHADOW] Would BLOCK duplicate JSON key on ${canonicalKey}`);
+        return {
+          status: upstreamRes.status,
+          headers: responseHeaders,
+          body: rawBody,
+          shimmed: false,
+          blocked: false,
+          ruleId: null,
+          overheadMs,
+          callerVersion: 'v1',
+          driftEvents: [],
+        };
+      }
+      this.blockedRequests++;
+      this.emit('BLOCK', 'proxy', `BLOCKED duplicate JSON key payload on ${canonicalKey} (parser-differential guard)`);
       return {
-        status: upstreamRes.status,
-        headers: responseHeaders,
-        body: rawBody,
+        status: 422,
+        headers: {
+          'content-type': 'application/json',
+          'x-airbag-no-retry': 'true',
+          'x-airbag-blocked-kind': 'duplicate_key',
+        },
+        body: JSON.stringify({
+          error: {
+            code: 'AIRBAG_DUPLICATE_KEY_BLOCKED',
+            message: 'Upstream JSON contains duplicate object keys; blocked to prevent parser-differential bypass.',
+          },
+        }),
         shimmed: false,
-        blocked: false,
+        blocked: true,
         ruleId: null,
         overheadMs,
         callerVersion: 'v1',
@@ -439,11 +493,13 @@ export class AirbagProxy {
     let synthesisResult: SynthesisResult | undefined;
 
     // 7. RAW-FIRST tokenization & drift inspection (BEFORE running any active shim!)
+    // Re-read activeRules after async upstream fetch so concurrent drifted requests do not stampede rule synthesis.
+    const currentActiveRule = this.activeRules.get(canonicalKey) ?? null;
     if (upstreamRes.status >= 200 && upstreamRes.status < 300 && isPlainObject(lossless.parsed)) {
       const tokenized = this.tokenizer.tokenizePayload(lossless.parsed).value;
       driftEvents = this.detector.observe(canonicalKey, tokenized, {
         statusCode: upstreamRes.status,
-        routeMovedTo: routeMovedTo ?? activeRule?.route_rewrite?.to_path ?? null,
+        routeMovedTo: routeMovedTo ?? currentActiveRule?.route_rewrite?.to_path ?? null,
       });
       for (const ev of driftEvents) {
         this.recentDriftEvents.push(ev);
@@ -545,7 +601,7 @@ export class AirbagProxy {
 
       // Handle structural drift when no matching active rule is compiled yet
       const structural = driftEvents.find((e) => e.kind === 'structural_drift' || e.kind === 'route_moved');
-      if (structural && !activeRule) {
+      if (structural && !currentActiveRule) {
         this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
         if (this.mode === 'shadow' && this.stagedShadowRules.has(canonicalKey)) {
           const staged = this.stagedShadowRules.get(canonicalKey)!;
@@ -739,7 +795,7 @@ export class AirbagProxy {
             };
           }
         }
-      } else if (structural && activeRule) {
+      } else if (structural && currentActiveRule) {
         // Keep collecting verified v2 samples matching the active rule
         this.pushSample(this.recentV2Samples, canonicalKey, tokenized);
       }
@@ -1014,6 +1070,7 @@ export class AirbagProxy {
     if (input.verifiedV2Samples) {
       this.verifiedV2Samples.clear();
       for (const [k, arr] of Object.entries(input.verifiedV2Samples)) {
+        if (!Array.isArray(arr)) continue;
         this.verifiedV2Samples.set(k, arr.slice(-20));
       }
     }

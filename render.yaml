@@ -17,3 +17,7 @@ services:
         value: "3100"
       - key: VENDOR_PORT
         value: "4100"
+      - key: PUBLIC_DEMO_READONLY_POLICY
+        value: "true"
+      - key: TRUST_PROXY
+        value: loopback,uniquelocal,linklocal,100.64.0.0/10

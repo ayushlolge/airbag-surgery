@@ -19,8 +19,19 @@ import { AirbagProxy } from '../proxy/proxy.js';
 import type { DeadLetterRecord, ProxyEvent, TrafficStats } from '../proxy/types.js';
 import { SlidingWindowRateLimiter } from '../security/rate-limiter.js';
 import type { CompiledShimRule } from '../shim/dsl.js';
-import { SurgeryEngine, type PullRequestRecord } from '../surgery/engine.js';
+import { SurgeryCancelledError, SurgeryEngine, SurgeryInProgressError, type PullRequestRecord } from '../surgery/engine.js';
 import { createVendorServer, type VendorMode, type VendorServerHandle } from '../vendor/server.js';
+import {
+  AsyncMutex,
+  cleanupSessionSseClients,
+  createInjectFetch,
+  DEFAULT_SESSION_ID,
+  dropSessionSseClient,
+  extractSessionId,
+  SessionManager,
+  type DemoSession,
+  type SseClient,
+} from './session-manager.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // Support both `tsx src/server/index.ts` (2 levels down) and compiled `node dist/cli/server/index.js` (3 levels down).
@@ -94,6 +105,8 @@ export interface ControlPlaneSnapshot {
   proxyMode: 'enforce' | 'shadow';
   githubConnected: boolean;
   openaiConnected: boolean;
+  publicDemoReadonlyPolicy?: boolean;
+  adminAuthRequired?: boolean;
   policySummary: {
     defaultAction: string;
     safeToAutoShim: string[];
@@ -152,9 +165,13 @@ export async function createControlPlaneServer(options?: {
   persistencePath?: string;
   auditLogPath?: string;
   adminToken?: string;
+  publicDemoReadonlyPolicy?: boolean;
+  trustProxy?: boolean | string | string[];
   githubWebhookSecret?: string;
   adminRateLimitMax?: number;
   demoMode?: boolean;
+  maxSessions?: number;
+  sessionTtlMs?: number;
 }): Promise<ControlPlaneHandle> {
   loadDotEnvIfPresent(resolve(ROOT_DIR, '.env'));
   const store = options?.persistencePath ? new StatePersistenceStore(options.persistencePath) : null;
@@ -166,6 +183,17 @@ export async function createControlPlaneServer(options?: {
   });
   const rawAdminToken = options?.adminToken ?? process.env.AIRBAG_ADMIN_TOKEN;
   const adminToken = typeof rawAdminToken === 'string' && rawAdminToken.trim().length > 0 ? rawAdminToken.trim() : undefined;
+  const readonlyPolicy =
+    (options?.publicDemoReadonlyPolicy ?? process.env.PUBLIC_DEMO_READONLY_POLICY?.trim().toLowerCase() === 'true') &&
+    !adminToken;
+  const envTrustProxy = process.env.TRUST_PROXY?.trim();
+  const parsedTrustProxy: boolean | string | string[] =
+    options?.trustProxy ??
+    (envTrustProxy === 'true'
+      ? true
+      : envTrustProxy === 'false' || !envTrustProxy
+        ? false
+        : envTrustProxy);
   const deniedAuditLimiter = new SlidingWindowRateLimiter({ maxRequests: 1, windowMs: 10_000, maxKeys: 500 });
   const webhookLimiter = new SlidingWindowRateLimiter({ maxRequests: 60, windowMs: 60_000, maxKeys: 500 });
   const recordDeniedAudit = (actor: string, action: string, target: string, reason: string) => {
@@ -192,18 +220,6 @@ export async function createControlPlaneServer(options?: {
   };
 
   const epPolicy = policy.endpoints[ENDPOINT_KEY]!;
-  const detector = new DriftDetector({
-    minSemanticSampleFloor: 50,
-    endpointConfigs: {
-      [ENDPOINT_KEY]: {
-        stratifyBy: epPolicy.stratify_by,
-        maxMedianRatio: epPolicy.semantic_invariants.amount?.max_median_ratio ?? 5.0,
-        epochYearRange: epPolicy.semantic_invariants.created_at?.epoch_year_range ?? [2020, 2035],
-      },
-    },
-  });
-  detector.seedBaseline(ENDPOINT_KEY, makeSeedSamples(), 200);
-
   const githubCfg =
     process.env.GITHUB_TOKEN && process.env.GITHUB_OWNER && process.env.GITHUB_REPO
       ? {
@@ -218,104 +234,192 @@ export async function createControlPlaneServer(options?: {
     ? { apiKey: process.env.OPENAI_API_KEY, model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini' }
     : undefined;
 
-  const events: ProxyEvent[] = [];
-  const sseClients = new Set<{ raw: NodeJS.WritableStream; heartbeat: ReturnType<typeof setInterval> }>();
-  let escEventSeq = 0;
+  const logger = createLogger('control_plane');
+  const surgeryMutex = new AsyncMutex();
 
-  const dropSseClient = (client: { raw: NodeJS.WritableStream; heartbeat: ReturnType<typeof setInterval> }) => {
-    clearInterval(client.heartbeat);
-    sseClients.delete(client);
-  };
-
-  const cleanupSseClients = () => {
-    for (const client of [...sseClients]) {
-      clearInterval(client.heartbeat);
-      const sock = client.raw as { end?: () => void; destroy?: () => void };
-      try {
-        sock.end?.();
-        sock.destroy?.();
-      } catch {
-        // Ignore already-closed socket
-      }
-      sseClients.delete(client);
-    }
-  };
-
-  const pushEvent = (event: ProxyEvent) => {
-    events.push(event);
-    if (events.length > 150) events.shift();
+  const pushSessionEvent = (session: DemoSession, event: ProxyEvent) => {
+    session.events.push(event);
+    if (session.events.length > 150) session.events.shift();
     const payload = `event: log\ndata: ${JSON.stringify(event)}\n\n`;
-    for (const client of sseClients) {
+    for (const client of session.sseClients) {
       try {
         client.raw.write(payload);
       } catch {
-        dropSseClient(client);
+        dropSessionSseClient(session, client);
       }
     }
   };
 
-  const logger = createLogger('control_plane');
-  const escalationBot = new EscalationBot({
-    github: githubCfg
-      ? { token: githubCfg.token, owner: githubCfg.owner, repo: githubCfg.repo }
-      : undefined,
-    alertWebhook: process.env.ALERT_WEBHOOK_URL
-      ? { webhookUrl: process.env.ALERT_WEBHOOK_URL }
-      : undefined,
-    onWebhookFailure: (info) => logger.warn('alert_webhook_failed', info),
-  });
+  const makeDetector = () => {
+    const det = new DriftDetector({
+      minSemanticSampleFloor: 50,
+      endpointConfigs: {
+        [ENDPOINT_KEY]: {
+          stratifyBy: epPolicy.stratify_by,
+          maxMedianRatio: epPolicy.semantic_invariants.amount?.max_median_ratio ?? 5.0,
+          epochYearRange: epPolicy.semantic_invariants.created_at?.epoch_year_range ?? [2020, 2035],
+        },
+      },
+    });
+    det.seedBaseline(ENDPOINT_KEY, makeSeedSamples(), 200);
+    return det;
+  };
 
-  let lastResponse: ControlPlaneSnapshot['lastResponse'] = null;
-  let seenTransformHeader = false;
-  let seenSemantic100x = false;
-  let seenNoRetry = false;
-  let drainV1Count = 0;
-  let drainV2Count = 0;
-  let drainDays = 0;
+  const createDemoSession = (
+    sessionId: string,
+    sessionVendor: VendorServerHandle,
+    ownsVendorServer: boolean
+  ): DemoSession => {
+    const isDefault = sessionId === DEFAULT_SESSION_ID;
+    const det = makeDetector();
+    const bot = new EscalationBot({
+      github: githubCfg
+        ? { token: githubCfg.token, owner: githubCfg.owner, repo: githubCfg.repo }
+        : undefined,
+      alertWebhook: process.env.ALERT_WEBHOOK_URL
+        ? { webhookUrl: process.env.ALERT_WEBHOOK_URL }
+        : undefined,
+      onWebhookFailure: (info) => logger.warn('alert_webhook_failed', info),
+    });
 
-  const proxy = new AirbagProxy({
-    policy,
-    upstreamBaseUrl: vendor.url,
+    const events: ProxyEvent[] = [];
+    const sseClients = new Set<SseClient>();
+    let escEventSeq = 0;
+    let sessionRef: DemoSession | undefined;
+
+    const emitToSession = (evt: ProxyEvent) => {
+      if (sessionRef) {
+        pushSessionEvent(sessionRef, evt);
+        return;
+      }
+      events.push(evt);
+      if (events.length > 150) events.shift();
+    };
+
+    const sessionProxy = new AirbagProxy({
+      policy,
+      upstreamBaseUrl: vendor.url,
+      detector: det,
+      tokenizer: new PiiTokenizer(isDefault ? 'airbag-demo-session' : `airbag-session-${sessionId}`),
+      allowLoopbackFromAllowlist: true,
+      fetchImpl: isDefault ? undefined : createInjectFetch(sessionVendor, vendor.url),
+      onEvent: emitToSession,
+      onEscalation: async (drift, reason, deadLetter) => {
+        const { issue, deduplicated } = await bot.escalate({ drift, reason, deadLetter });
+        const seq = sessionRef ? ++sessionRef.escEventSeq : ++escEventSeq;
+        emitToSession({
+          id: `esc_${seq}`,
+          timestamp: new Date().toISOString(),
+          level: 'BLOCK',
+          stage: 'escalation',
+          message: deduplicated
+            ? `Deduplicated Issue #${issue.number} (occurrences=${issue.occurrences}) — no alert storm`
+            : `Opened ${issue.mode === 'github' ? 'GitHub' : 'local'} Issue #${issue.number}: ${issue.title}`,
+          metadata: { issueId: issue.issueId, url: issue.url, deduplicated },
+        });
+      },
+    });
+
+    const sessionSurgery = new SurgeryEngine({
+      repoRoot: ROOT_DIR,
+      checkoutDir: 'demo-checkout',
+      openai: openaiCfg,
+      github: githubCfg,
+      onEvent: emitToSession,
+    });
+
+    const session: DemoSession = {
+      id: sessionId,
+      isDefault,
+      vendor: sessionVendor,
+      ownsVendorServer,
+      detector: det,
+      proxy: sessionProxy,
+      escalationBot: bot,
+      surgery: sessionSurgery,
+      events,
+      sseClients,
+      lastResponse: null,
+      seenTransformHeader: false,
+      seenSemantic100x: false,
+      seenNoRetry: false,
+      drainV1Count: 0,
+      drainV2Count: 0,
+      drainDays: 0,
+      paySeq: 0,
+      escEventSeq,
+      demoGeneration: 0,
+      surgeryInFlight: false,
+      lastAccessAt: Date.now(),
+    };
+    sessionRef = session;
+
+    return session;
+  };
+
+  const defaultSession = createDemoSession(DEFAULT_SESSION_ID, vendor, false);
+  const {
     detector,
-    tokenizer: new PiiTokenizer('airbag-demo-session'),
-    allowLoopbackFromAllowlist: true,
-    onEvent: pushEvent,
-    onEscalation: async (drift, reason, deadLetter) => {
-      const { issue, deduplicated } = await escalationBot.escalate({ drift, reason, deadLetter });
-      pushEvent({
-        id: `esc_${++escEventSeq}`,
+    proxy,
+    escalationBot,
+    surgery,
+  } = defaultSession;
+
+  const sessions = new SessionManager(defaultSession, {
+    maxSessions: options?.maxSessions,
+    ttlMs: options?.sessionTtlMs,
+    createEphemeralSession: (sessionId) => {
+      const ephemeralVendor = createVendorServer();
+      ephemeralVendor.url = vendor.url;
+      const created = createDemoSession(sessionId, ephemeralVendor, true);
+      pushSessionEvent(created, {
+        id: 'init_1',
         timestamp: new Date().toISOString(),
-        level: 'BLOCK',
-        stage: 'escalation',
-        message: deduplicated
-          ? `Deduplicated Issue #${issue.number} (occurrences=${issue.occurrences}) — no alert storm`
-          : `Opened ${issue.mode === 'github' ? 'GitHub' : 'local'} Issue #${issue.number}: ${issue.title}`,
-        metadata: { issueId: issue.issueId, url: issue.url, deduplicated },
+        level: 'INFO',
+        stage: 'detector',
+        message: 'Baseline cohort v1 frozen (N=50 USD + N=50 JPY) — zero OpenAPI spec required',
       });
+      return created;
     },
   });
 
-  const surgery = new SurgeryEngine({
-    repoRoot: ROOT_DIR,
-    checkoutDir: 'demo-checkout',
-    openai: openaiCfg,
-    github: githubCfg,
-    onEvent: pushEvent,
-  });
+  const resolveSession = (
+    req: { headers: Record<string, string | string[] | undefined>; query?: unknown },
+    reply: { code: (s: number) => { send: (b: unknown) => unknown } }
+  ): DemoSession | null => {
+    const parsed = extractSessionId({ headers: req.headers, query: req.query });
+    if (!parsed.ok) {
+      reply.code(400).send({
+        error: {
+          code: 'INVALID_SESSION_ID',
+          message: 'Session ID must match /^[a-zA-Z0-9_-]{8,64}$/',
+        },
+      });
+      return null;
+    }
+    return sessions.getOrCreate(parsed.sessionId);
+  };
 
-  const persistNow = () => {
-    if (!store) return;
-    store.save({
-      proxyMode: proxy.getMode(),
-      activeRules: proxy.getAllRules(),
-      retiredRules: proxy.getRetiredRules(),
-      verifiedV2Samples: {
-        [ENDPOINT_KEY]: proxy.getVerifiedV2Samples(ENDPOINT_KEY),
-      },
-      issues: escalationBot.listIssues(),
-      pullRequests: surgery.listPullRequests(),
-      detectorState: detector.exportState(),
-    });
+  const persistNow = (session: DemoSession = defaultSession) => {
+    if (!store || !session.isDefault) return;
+    try {
+      store.save({
+        proxyMode: session.proxy.getMode(),
+        activeRules: session.proxy.getAllRules(),
+        retiredRules: session.proxy.getRetiredRules(),
+        verifiedV2Samples: {
+          [ENDPOINT_KEY]: session.proxy.getVerifiedV2Samples(ENDPOINT_KEY),
+        },
+        issues: session.escalationBot.listIssues(),
+        pullRequests: session.surgery.listPullRequests(),
+        detectorState: session.detector.exportState(),
+      });
+    } catch (err) {
+      logger.error('state_persist_failed', {
+        error: err instanceof Error ? err.message : String(err),
+        path: store.getPath(),
+      });
+    }
   };
 
   // Hydrate persisted state on startup if snapshot exists
@@ -333,7 +437,7 @@ export async function createControlPlaneServer(options?: {
       if (saved.detectorState) {
         detector.hydrateState(saved.detectorState);
       }
-      pushEvent({
+      pushSessionEvent(defaultSession, {
         id: 'init_restore',
         timestamp: new Date().toISOString(),
         level: 'INFO',
@@ -343,11 +447,11 @@ export async function createControlPlaneServer(options?: {
     }
   }
 
-  const buildSnapshot = (): ControlPlaneSnapshot => {
-    const activeRules = proxy.getAllRules();
-    const retiredRules = proxy.getRetiredRules();
-    const issues = escalationBot.listIssues();
-    const prs = surgery.listPullRequests();
+  const buildSnapshot = (session: DemoSession = defaultSession): ControlPlaneSnapshot => {
+    const activeRules = session.proxy.getAllRules();
+    const retiredRules = session.proxy.getRetiredRules();
+    const issues = session.escalationBot.listIssues();
+    const prs = session.surgery.listPullRequests();
     const pr1 = prs.find((p) => p.phase === 'pr1_migrate');
     const pr2 = prs.find((p) => p.phase === 'pr2_delete_shim');
 
@@ -355,17 +459,18 @@ export async function createControlPlaneServer(options?: {
     if (retiredRules.length > 0) act = 'ACT_3_SHIM_RETIRED';
     else if (pr2) act = 'ACT_3_PR2_OPEN';
     else if (pr1) act = 'ACT_3_PR1_OPEN';
-    else if (seenSemantic100x || lastResponse?.blocked) act = 'ACT_2_SEMANTIC_BLOCKED';
+    else if (session.seenSemantic100x || session.lastResponse?.blocked) act = 'ACT_2_SEMANTIC_BLOCKED';
     else if (activeRules.length > 0) act = 'ACT_1_SHIM_ACTIVE';
 
+    const liveEpPolicy = policy.endpoints[ENDPOINT_KEY] ?? epPolicy;
     const refRule = activeRules[0] ?? retiredRules[0]?.rule;
     const drainCheck = refRule
-      ? surgery.simulateDrainCheck({
+      ? session.surgery.simulateDrainCheck({
           rule: refRule,
-          v1RequestsSincePr1: drainV1Count,
-          v2RequestsSincePr1: drainV2Count,
-          drainDaysElapsed: drainDays,
-          requiredDrainDays: epPolicy.drain_gate.zero_v1_days_before_pr2,
+          v1RequestsSincePr1: session.drainV1Count,
+          v2RequestsSincePr1: session.drainV2Count,
+          drainDaysElapsed: session.drainDays,
+          requiredDrainDays: liveEpPolicy.drain_gate.zero_v1_days_before_pr2,
         })
       : {
           eligibleForPr2: false,
@@ -376,41 +481,43 @@ export async function createControlPlaneServer(options?: {
 
     return {
       act,
-      vendorMode: vendor.getMode(),
-      proxyMode: proxy.getMode(),
+      vendorMode: session.vendor.getMode(),
+      proxyMode: session.proxy.getMode(),
       githubConnected: Boolean(githubCfg),
       openaiConnected: Boolean(openaiCfg),
+      publicDemoReadonlyPolicy: readonlyPolicy,
+      adminAuthRequired: Boolean(adminToken),
       policySummary: {
         defaultAction: policy.default_action,
-        safeToAutoShim: epPolicy.safe_to_auto_shim,
-        criticalNeverAutoHeal: epPolicy.critical_never_auto_heal,
-        knownRouteAliases: epPolicy.known_route_aliases,
-        capabilityHeader: epPolicy.drain_gate.capability_header,
-        zeroV1DaysBeforePr2: epPolicy.drain_gate.zero_v1_days_before_pr2,
+        safeToAutoShim: liveEpPolicy.safe_to_auto_shim,
+        criticalNeverAutoHeal: liveEpPolicy.critical_never_auto_heal,
+        knownRouteAliases: liveEpPolicy.known_route_aliases,
+        capabilityHeader: liveEpPolicy.drain_gate.capability_header,
+        zeroV1DaysBeforePr2: liveEpPolicy.drain_gate.zero_v1_days_before_pr2,
       },
-      trafficStats: proxy.getTrafficStats(),
+      trafficStats: session.proxy.getTrafficStats(),
       drainState: {
-        v1Count: drainV1Count,
-        v2Count: drainV2Count,
-        drainDays,
+        v1Count: session.drainV1Count,
+        v2Count: session.drainV2Count,
+        drainDays: session.drainDays,
         ...drainCheck,
       },
-      baselineCohort: detector.getBaselineCohort(ENDPOINT_KEY),
-      cohorts: detector.getCohorts(ENDPOINT_KEY),
+      baselineCohort: session.detector.getBaselineCohort(ENDPOINT_KEY),
+      cohorts: session.detector.getCohorts(ENDPOINT_KEY),
       activeRules,
-      stagedRules: proxy.getStagedShadowRules(),
+      stagedRules: session.proxy.getStagedShadowRules(),
       retiredRules,
       issues,
-      deadLetters: proxy.getDeadLetters(),
+      deadLetters: session.proxy.getDeadLetters(),
       pullRequests: prs,
-      events: [...events].slice(-80),
-      lastResponse,
+      events: [...session.events].slice(-80),
+      lastResponse: session.lastResponse,
       proofChecklist: {
         noOpenApiRequired: true,
         sixOpDslActive: activeRules.length > 0 || retiredRules.length > 0,
-        transformHeaderEmitted: seenTransformHeader,
-        semantic100xBlocked: seenSemantic100x,
-        noRetryHeaderSent: seenNoRetry,
+        transformHeaderEmitted: session.seenTransformHeader,
+        semantic100xBlocked: session.seenSemantic100x,
+        noRetryHeaderSent: session.seenNoRetry,
         deduplicatedIssueCreated: issues.length > 0,
         pr1TscAndAntiGamingPassed: Boolean(pr1?.checks.typecheckPassed && pr1?.checks.antiGamingPassed),
         pr2ShimDeleted: Boolean(pr2 && retiredRules.length > 0),
@@ -418,18 +525,37 @@ export async function createControlPlaneServer(options?: {
     };
   };
 
-  const broadcastState = () => {
-    const payload = `event: state\ndata: ${JSON.stringify(buildSnapshot())}\n\n`;
-    for (const client of sseClients) {
+  const broadcastState = (session: DemoSession = defaultSession) => {
+    const payload = `event: state\ndata: ${JSON.stringify(buildSnapshot(session))}\n\n`;
+    for (const client of session.sseClients) {
       try {
         client.raw.write(payload);
       } catch {
-        dropSseClient(client);
+        dropSessionSseClient(session, client);
       }
     }
   };
 
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, trustProxy: parsedTrustProxy });
+
+  const shouldSendHsts = (headers: Record<string, string | string[] | undefined>): boolean => {
+    const rawProto = headers['x-forwarded-proto'];
+    const proto = Array.isArray(rawProto) ? rawProto[0] : rawProto;
+    return process.env.NODE_ENV === 'production' || (typeof proto === 'string' && proto.split(',')[0]?.trim().toLowerCase() === 'https');
+  };
+
+  const getRateLimitKey = (req: {
+    ip?: string;
+    raw?: { socket?: { remoteAddress?: string } };
+  }): string => {
+    // Under unbounded trustProxy=true, pin rate limiting to socket peer IP so spoofed X-Forwarded-For cannot bypass limits.
+    if (parsedTrustProxy === true) {
+      return req.raw?.socket?.remoteAddress ?? req.ip ?? 'local';
+    }
+    return req.ip ?? req.raw?.socket?.remoteAddress ?? 'local';
+  };
+
+  const CSP_HEADER = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:";
 
   // Security headers & correlation IDs on every response
   app.addHook('onSend', async (req, reply) => {
@@ -437,19 +563,24 @@ export async function createControlPlaneServer(options?: {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'no-referrer');
-    reply.header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
+    reply.header('Content-Security-Policy', CSP_HEADER);
+    if (shouldSendHsts(req.headers)) {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
   });
 
   app.addHook('onClose', async () => {
-    cleanupSseClients();
+    for (const s of sessions.listAll()) {
+      cleanupSessionSseClients(s);
+    }
   });
 
   // Optional constant-time Bearer token auth + bounded sliding-window rate limiter for admin routes.
   const requireAdmin = (
-    req: { ip?: string; headers: Record<string, string | string[] | undefined> },
+    req: { ip?: string; raw?: { socket?: { remoteAddress?: string } }; headers: Record<string, string | string[] | undefined> },
     reply: { code: (s: number) => { header: (k: string, v: string) => { send: (b: unknown) => unknown }; send: (b: unknown) => unknown } }
   ): boolean => {
-    const clientKey = req.ip ?? 'local';
+    const clientKey = getRateLimitKey(req);
     const rl = adminLimiter.check(clientKey);
     if (!rl.allowed) {
       recordDeniedAudit(clientKey, 'admin_rate_limit', 'api', 'rate_limited');
@@ -532,8 +663,10 @@ export async function createControlPlaneServer(options?: {
 
   app.get('/api/shadow/report', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
     const query = (req.query ?? {}) as { format?: string };
-    const report = proxy.getShadowReport();
+    const report = session.proxy.getShadowReport();
     if (query.format === 'markdown') {
       return reply.header('Content-Type', 'text/markdown; charset=utf-8').send(report.markdownSummary);
     }
@@ -553,11 +686,13 @@ export async function createControlPlaneServer(options?: {
 
   app.post('/api/shadow/promote', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
     const parsed = z.object({ endpoint: z.string().min(1) }).safeParse(req.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'endpoint required' } });
     }
-    const promoted = proxy.promoteShadowRule(parsed.data.endpoint);
+    const promoted = session.proxy.promoteShadowRule(parsed.data.endpoint);
     if (!promoted) {
       return reply.code(404).send({
         error: { code: 'NO_STAGED_RULE', message: `No staged shadow rule for ${parsed.data.endpoint}` },
@@ -570,8 +705,8 @@ export async function createControlPlaneServer(options?: {
       outcome: 'allowed',
       details: { ruleId: promoted.rule_id },
     });
-    persistNow();
-    broadcastState();
+    persistNow(session);
+    broadcastState(session);
     return { promoted: true, rule: promoted };
   });
 
@@ -591,6 +726,15 @@ export async function createControlPlaneServer(options?: {
       });
     }
     if (!requireAdmin(req, reply)) return reply;
+    if (readonlyPolicy) {
+      recordDeniedAudit(req.ip ?? 'local', 'policy_updated', 'airbag.policy.yaml', 'demo_policy_locked');
+      return reply.code(403).send({
+        error: {
+          code: 'DEMO_POLICY_LOCKED',
+          message: 'Policy editing is locked on the shared public demo.',
+        },
+      });
+    }
     const parsed = z.object({ yaml: z.string().min(1).max(65_536) }).safeParse(req.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'yaml string required (max 64KB)' } });
@@ -604,7 +748,9 @@ export async function createControlPlaneServer(options?: {
         upstream_allowlist: [...new Set([...nextBase.upstream_allowlist, vendor.url])],
       };
       activePolicyYaml = parsed.data.yaml;
-      proxy.setPolicy(policy);
+      for (const s of sessions.listAll()) {
+        s.proxy.setPolicy(policy);
+      }
       auditLog.record({
         actor: req.ip ?? 'admin',
         action: 'policy_updated',
@@ -612,6 +758,7 @@ export async function createControlPlaneServer(options?: {
         outcome: 'allowed',
         details: { version: policy.version, endpoints: Object.keys(policy.endpoints), prevYamlHash, nextYamlHash },
       });
+      persistNow();
       broadcastState();
       return { updated: true, summary: buildSnapshot().policySummary };
     } catch (err) {
@@ -636,9 +783,16 @@ export async function createControlPlaneServer(options?: {
     if (!requireAdmin(req, reply)) return reply;
     const q = (req.query ?? {}) as { limit?: string };
     const limit = Math.min(200, Math.max(1, Number(q.limit ?? 50) || 50));
+    const rawEntries = auditLog.listRecent(limit);
+    const entries = readonlyPolicy
+      ? rawEntries.map((entry) => ({
+          ...entry,
+          actor: `anon_${createHash('sha256').update(entry.actor).digest('hex').slice(0, 8)}`,
+        }))
+      : rawEntries;
     return {
       integrity: auditLog.verifyChain(),
-      entries: auditLog.listRecent(limit),
+      entries,
     };
   });
 
@@ -648,7 +802,7 @@ export async function createControlPlaneServer(options?: {
       done(null, body);
     });
     scoped.post('/webhooks/github', { bodyLimit: 262_144 }, async (req, reply) => {
-      const whRl = webhookLimiter.check(req.ip ?? 'github');
+      const whRl = webhookLimiter.check(getRateLimitKey(req));
       if (!whRl.allowed) {
         return reply
           .code(429)
@@ -704,72 +858,99 @@ export async function createControlPlaneServer(options?: {
     });
   });
 
-  app.get('/api/state', async () => buildSnapshot());
+  app.get('/api/state', async (req, reply) => {
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
+    return buildSnapshot(session);
+  });
 
   app.get('/api/events', async (req, reply) => {
-    reply.hijack();
-    reply.raw.writeHead(200, {
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
+    const sseHeaders: Record<string, string> = {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
-    });
-    reply.raw.write(`event: state\ndata: ${JSON.stringify(buildSnapshot())}\n\n`);
+      'x-request-id': getOrCreateRequestId(req.headers),
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': CSP_HEADER,
+    };
+    if (shouldSendHsts(req.headers)) {
+      sseHeaders['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
+    }
+    reply.hijack();
+    reply.raw.writeHead(200, sseHeaders);
+    reply.raw.write(`event: state\ndata: ${JSON.stringify(buildSnapshot(session))}\n\n`);
 
-    const client: { raw: NodeJS.WritableStream; heartbeat: ReturnType<typeof setInterval> } = {
+    const client: SseClient = {
       raw: reply.raw,
       heartbeat: setInterval(() => {
         try {
           reply.raw.write(`: ping\n\n`);
         } catch {
-          dropSseClient(client);
+          dropSessionSseClient(session, client);
         }
       }, 15000),
     };
-    sseClients.add(client);
+    session.sseClients.add(client);
 
     req.raw.on('close', () => {
-      dropSseClient(client);
+      dropSessionSseClient(session, client);
     });
   });
+
+  const JSON_CT_RE = /\bapplication\/(?:[a-z0-9.+-]+\+)?json\b/i;
 
   const PaySchema = z.object({
     amount: z.number().positive().finite().default(49.99),
     currency: z.enum(['USD', 'EUR', 'GBP', 'JPY']).default('USD'),
-    phone: z.string().min(4).max(32).default('+1-555-0198'),
+    phone: z.string().regex(/^\+?[0-9()\s.\-]{4,32}$/, 'Invalid phone format').default('+1-555-0198'),
     callerVersion: z.enum(['v1', 'v2']).default('v1'),
     idempotencyKey: z.string().min(1).optional(),
   });
 
-  let paySeq = 0;
   app.post('/api/checkout/pay', async (req, reply) => {
+    if (adminToken && !requireAdmin(req, reply)) return reply;
+    const rawCt = req.headers['content-type'];
+    const contentType = Array.isArray(rawCt) ? rawCt[0] : rawCt;
+    if (contentType !== undefined && !JSON_CT_RE.test(contentType)) {
+      return reply.code(415).send({
+        error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' },
+      });
+    }
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
     const parsed = PaySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({
         error: { code: 'VALIDATION_ERROR', message: 'Invalid checkout request', details: parsed.error.flatten() },
       });
     }
-    paySeq++;
+    const liveEpPolicy = policy.endpoints[ENDPOINT_KEY] ?? epPolicy;
+    session.paySeq++;
     const { amount, currency, phone, callerVersion, idempotencyKey } = parsed.data;
     const reqHeaders: Record<string, string> = {
       'content-type': 'application/json',
-      'idempotency-key': idempotencyKey ?? `idem_demo_${paySeq}_${Date.now().toString(36)}`,
+      'idempotency-key': idempotencyKey ?? `idem_demo_${session.paySeq}_${Date.now().toString(36)}`,
     };
     const path = callerVersion === 'v2' ? '/v2/payments/charge' : '/v1/charge';
     if (callerVersion === 'v2') {
-      reqHeaders[epPolicy.drain_gate.capability_header] = 'v2';
+      reqHeaders[liveEpPolicy.drain_gate.capability_header] = 'v2';
     }
 
-    const res = await proxy.forward({
+    const res = await session.proxy.forward({
       method: 'POST',
       path,
       headers: reqHeaders,
       body: JSON.stringify({ amount, currency, user_phone: phone }),
     });
 
-    if (res.headers['x-airbag-transform-id']) seenTransformHeader = true;
-    if (res.headers['x-airbag-no-retry'] === 'true') seenNoRetry = true;
+    if (res.headers['x-airbag-transform-id']) session.seenTransformHeader = true;
+    if (res.headers['x-airbag-no-retry'] === 'true') session.seenNoRetry = true;
     if (res.blocked && res.driftEvents.some((e) => e.kind === 'semantic_magnitude')) {
-      seenSemantic100x = true;
+      session.seenSemantic100x = true;
     }
 
     let parsedBody: unknown = res.body;
@@ -779,12 +960,12 @@ export async function createControlPlaneServer(options?: {
       // keep raw
     }
 
-    if (surgery.listPullRequests().some((p) => p.phase === 'pr1_migrate')) {
-      if (callerVersion === 'v2') drainV2Count++;
-      else drainV1Count++;
+    if (session.surgery.listPullRequests().some((p) => p.phase === 'pr1_migrate')) {
+      if (callerVersion === 'v2') session.drainV2Count++;
+      else session.drainV1Count++;
     }
 
-    lastResponse = {
+    session.lastResponse = {
       status: res.status,
       callerVersion: res.callerVersion,
       shimmed: res.shimmed,
@@ -795,15 +976,19 @@ export async function createControlPlaneServer(options?: {
       body: parsedBody,
     };
 
-    persistNow();
-    broadcastState();
+    persistNow(session);
+    broadcastState(session);
     return reply.code(res.status).send({
       ok: res.status >= 200 && res.status < 300,
-      ...lastResponse,
+      ...session.lastResponse,
     });
   });
 
   app.post('/api/traffic/burst', async (req, reply) => {
+    if (adminToken && !requireAdmin(req, reply)) return reply;
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
+    const liveEpPolicy = policy.endpoints[ENDPOINT_KEY] ?? epPolicy;
     const parsed = z
       .object({
         count: z.number().int().min(1).max(50).default(10),
@@ -821,15 +1006,15 @@ export async function createControlPlaneServer(options?: {
     const amount = parsed.data.currency === 'JPY' ? 7500 : 49.99;
 
     for (let i = 0; i < parsed.data.count; i++) {
-      paySeq++;
+      session.paySeq++;
       const headers: Record<string, string> = {
         'content-type': 'application/json',
-        'idempotency-key': `idem_burst_${paySeq}_${i}`,
+        'idempotency-key': `idem_burst_${session.paySeq}_${i}`,
       };
       if (parsed.data.callerVersion === 'v2') {
-        headers[epPolicy.drain_gate.capability_header] = 'v2';
+        headers[liveEpPolicy.drain_gate.capability_header] = 'v2';
       }
-      const r = await proxy.forward({
+      const r = await session.proxy.forward({
         method: 'POST',
         path: parsed.data.callerVersion === 'v2' ? '/v2/payments/charge' : '/v1/charge',
         headers,
@@ -838,60 +1023,65 @@ export async function createControlPlaneServer(options?: {
       if (r.status >= 200 && r.status < 300) succeeded++;
       if (r.shimmed) {
         shimmed++;
-        seenTransformHeader = true;
+        session.seenTransformHeader = true;
       }
       if (r.headers['x-airbag-no-retry'] === 'true') {
-        seenNoRetry = true;
+        session.seenNoRetry = true;
       }
       if (r.blocked) blocked++;
-      if (surgery.listPullRequests().some((p) => p.phase === 'pr1_migrate')) {
-        if (parsed.data.callerVersion === 'v2') drainV2Count++;
-        else drainV1Count++;
+      if (session.surgery.listPullRequests().some((p) => p.phase === 'pr1_migrate')) {
+        if (parsed.data.callerVersion === 'v2') session.drainV2Count++;
+        else session.drainV1Count++;
       }
     }
 
-    broadcastState();
+    persistNow(session);
+    broadcastState(session);
     return { sent: parsed.data.count, succeeded, shimmed, blocked, llmCallsUsed: 0 };
   });
 
   app.post('/api/vendor/mode', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
     const parsed = z.object({ mode: VendorModeSchema }).safeParse(req.body);
     if (!parsed.success) {
       return reply.code(422).send({
         error: { code: 'VALIDATION_ERROR', message: 'Unknown vendor mode', details: parsed.error.flatten() },
       });
     }
-    const previousMode = vendor.getMode();
-    vendor.setMode(parsed.data.mode);
+    const previousMode = session.vendor.getMode();
+    session.vendor.setMode(parsed.data.mode);
 
     // Switching back to pre-route-move modes clears active route rewrite so baseline works without reset.
     if (parsed.data.mode === 'v1' || parsed.data.mode === 'v1_jpy') {
-      proxy.clearRouteRewriteForReset();
+      session.proxy.clearRouteRewriteForReset();
     }
 
-    pushEvent({
+    pushSessionEvent(session, {
       id: `mode_${Date.now().toString(36)}`,
       timestamp: new Date().toISOString(),
       level: parsed.data.mode === 'v1' || parsed.data.mode === 'v1_jpy' ? 'INFO' : 'WARN',
       stage: 'proxy',
       message: `Vendor switched: ${previousMode} -> ${parsed.data.mode}`,
     });
-    persistNow();
-    broadcastState();
+    persistNow(session);
+    broadcastState(session);
     return { mode: parsed.data.mode, previousMode };
   });
 
   app.post('/api/proxy/mode', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
     const parsed = z.object({ mode: z.enum(['enforce', 'shadow']) }).safeParse(req.body);
     if (!parsed.success) {
       return reply.code(422).send({
         error: { code: 'VALIDATION_ERROR', message: 'proxy mode must be enforce or shadow' },
       });
     }
-    const previousMode = proxy.getMode();
-    proxy.setMode(parsed.data.mode);
+    const previousMode = session.proxy.getMode();
+    session.proxy.setMode(parsed.data.mode);
     auditLog.record({
       actor: req.ip ?? 'admin',
       action: 'proxy_mode_changed',
@@ -899,14 +1089,24 @@ export async function createControlPlaneServer(options?: {
       outcome: 'allowed',
       details: { from: previousMode, to: parsed.data.mode },
     });
-    persistNow();
-    broadcastState();
+    persistNow(session);
+    broadcastState(session);
     return { mode: parsed.data.mode, previousMode };
   });
 
   app.post('/api/surgery/pr1', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
-    const rule = proxy.getActiveRule(ENDPOINT_KEY);
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
+    if (session.surgeryInFlight) {
+      return reply.code(409).send({
+        error: {
+          code: 'SURGERY_IN_PROGRESS',
+          message: 'A Surgery operation is already in progress for this session.',
+        },
+      });
+    }
+    const rule = session.proxy.getActiveRule(ENDPOINT_KEY);
     if (!rule) {
       return reply.code(409).send({
         error: {
@@ -915,7 +1115,7 @@ export async function createControlPlaneServer(options?: {
         },
       });
     }
-    const verifiedSamples = proxy.getVerifiedV2Samples(ENDPOINT_KEY);
+    const verifiedSamples = session.proxy.getVerifiedV2Samples(ENDPOINT_KEY);
     const v2Sample = verifiedSamples[verifiedSamples.length - 1];
     if (!v2Sample) {
       return reply.code(409).send({
@@ -923,26 +1123,58 @@ export async function createControlPlaneServer(options?: {
       });
     }
 
+    const startGen = session.demoGeneration;
+    session.surgeryInFlight = true;
     try {
-      const pr1 = await surgery.runPr1Migration({ rule, v2Sample });
-      drainV1Count = Math.max(drainV1Count, 12);
-      drainV2Count = Math.max(drainV2Count, 18);
-      drainDays = 0;
-      persistNow();
-      broadcastState();
+      const pr1 = await surgeryMutex.run(() =>
+        session.surgery.runPr1Migration({
+          rule,
+          v2Sample,
+          isCancelled: () => session.demoGeneration !== startGen,
+        })
+      );
+      if (session.demoGeneration !== startGen) {
+        // Guard against a concurrent reset completing right as an async run returned (e.g., stubbed or late reset).
+        session.surgery.reset();
+        return reply.code(409).send({
+          error: {
+            code: 'SURGERY_CANCELLED',
+            message: 'Demo was reset while Surgery PR #1 was running.',
+          },
+        });
+      }
+      session.drainV1Count = Math.max(session.drainV1Count, 12);
+      session.drainV2Count = Math.max(session.drainV2Count, 18);
+      session.drainDays = 0;
+      persistNow(session);
+      broadcastState(session);
       return pr1;
     } catch (err) {
+      if (err instanceof SurgeryInProgressError) {
+        return reply.code(409).send({
+          error: { code: 'SURGERY_IN_PROGRESS', message: err.message },
+        });
+      }
+      if (err instanceof SurgeryCancelledError) {
+        return reply.code(409).send({
+          error: { code: 'SURGERY_CANCELLED', message: err.message },
+        });
+      }
       return reply.code(500).send({
         error: {
           code: 'SURGERY_FAILED',
           message: err instanceof Error ? err.message : String(err),
         },
       });
+    } finally {
+      session.surgeryInFlight = false;
     }
   });
 
   app.post('/api/surgery/drain', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
     const parsed = z
       .object({
         v1Count: z.number().int().min(0).default(0),
@@ -954,43 +1186,88 @@ export async function createControlPlaneServer(options?: {
       return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'Invalid drain params' } });
     }
 
-    const pr1 = surgery.listPullRequests().find((p) => p.phase === 'pr1_migrate');
-    const rule = proxy.getActiveRule(ENDPOINT_KEY) ?? proxy.getRetiredRules()[0]?.rule;
+    const pr1 = session.surgery.listPullRequests().find((p) => p.phase === 'pr1_migrate');
+    const rule = session.proxy.getActiveRule(ENDPOINT_KEY) ?? session.proxy.getRetiredRules()[0]?.rule;
     if (!pr1 || !rule) {
       return reply.code(409).send({
         error: { code: 'PR1_REQUIRED', message: 'Run Surgery PR #1 before simulating drain window.' },
       });
     }
 
-    drainV1Count = parsed.data.v1Count;
-    drainV2Count = parsed.data.v2Count;
-    drainDays = parsed.data.drainDays;
+    session.drainV1Count = parsed.data.v1Count;
+    session.drainV2Count = parsed.data.v2Count;
+    session.drainDays = parsed.data.drainDays;
 
-    const drainCheck = surgery.simulateDrainCheck({
+    const drainCheck = session.surgery.simulateDrainCheck({
       rule,
-      v1RequestsSincePr1: drainV1Count,
-      v2RequestsSincePr1: drainV2Count,
-      drainDaysElapsed: drainDays,
-      requiredDrainDays: epPolicy.drain_gate.zero_v1_days_before_pr2,
+      v1RequestsSincePr1: session.drainV1Count,
+      v2RequestsSincePr1: session.drainV2Count,
+      drainDaysElapsed: session.drainDays,
+      requiredDrainDays: (policy.endpoints[ENDPOINT_KEY] ?? epPolicy).drain_gate.zero_v1_days_before_pr2,
     });
 
     let pr2: PullRequestRecord | undefined;
-    if (drainCheck.eligibleForPr2 && !surgery.listPullRequests().some((p) => p.phase === 'pr2_delete_shim')) {
-      pr2 = await surgery.runPr2DeleteShim({ rule, pr1, drainDaysElapsed: drainDays });
-      proxy.markRulePendingRetirement(ENDPOINT_KEY);
+    if (drainCheck.eligibleForPr2 && !session.surgery.listPullRequests().some((p) => p.phase === 'pr2_delete_shim')) {
+      if (session.surgeryInFlight) {
+        return reply.code(409).send({
+          error: {
+            code: 'SURGERY_IN_PROGRESS',
+            message: 'A Surgery operation is already in progress for this session.',
+          },
+        });
+      }
+      const startGen = session.demoGeneration;
+      session.surgeryInFlight = true;
+      try {
+        pr2 = await surgeryMutex.run(() =>
+          session.surgery.runPr2DeleteShim({
+            rule,
+            pr1,
+            drainDaysElapsed: session.drainDays,
+            isCancelled: () => session.demoGeneration !== startGen,
+          })
+        );
+        if (session.demoGeneration !== startGen) {
+          session.surgery.reset();
+          return reply.code(409).send({
+            error: {
+              code: 'SURGERY_CANCELLED',
+              message: 'Demo was reset while Surgery PR #2 was running.',
+            },
+          });
+        }
+        session.proxy.markRulePendingRetirement(ENDPOINT_KEY);
+      } catch (err) {
+        if (err instanceof SurgeryInProgressError) {
+          return reply.code(409).send({
+            error: { code: 'SURGERY_IN_PROGRESS', message: err.message },
+          });
+        }
+        if (err instanceof SurgeryCancelledError) {
+          return reply.code(409).send({
+            error: { code: 'SURGERY_CANCELLED', message: err.message },
+          });
+        }
+        throw err;
+      } finally {
+        session.surgeryInFlight = false;
+      }
     }
 
-    broadcastState();
+    persistNow(session);
+    broadcastState(session);
     return { drainCheck, pr2 };
   });
 
   app.post('/api/surgery/pr2/merge', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
     const parsed = z.object({ prId: z.string().min(1) }).safeParse(req.body ?? {});
     if (!parsed.success) {
       return reply.code(422).send({ error: { code: 'VALIDATION_ERROR', message: 'prId required' } });
     }
-    const target = surgery.listPullRequests().find((p) => p.prId === parsed.data.prId);
+    const target = session.surgery.listPullRequests().find((p) => p.prId === parsed.data.prId);
     if (!target) {
       return reply.code(404).send({ error: { code: 'PR_NOT_FOUND', message: 'Pull request not found' } });
     }
@@ -1003,8 +1280,8 @@ export async function createControlPlaneServer(options?: {
         },
       });
     }
-    const merged = surgery.markPrMerged(parsed.data.prId);
-    const retired = proxy.retireRule(ENDPOINT_KEY);
+    const merged = session.surgery.markPrMerged(parsed.data.prId);
+    const retired = session.proxy.retireRule(ENDPOINT_KEY);
     auditLog.record({
       actor: req.ip ?? 'admin',
       action: 'pr2_merged',
@@ -1012,8 +1289,8 @@ export async function createControlPlaneServer(options?: {
       outcome: 'allowed',
       details: { retiredRuleId: retired?.rule_id ?? null },
     });
-    persistNow();
-    broadcastState();
+    persistNow(session);
+    broadcastState(session);
     return {
       merged: true,
       retiredRuleId: retired?.rule_id ?? null,
@@ -1023,37 +1300,51 @@ export async function createControlPlaneServer(options?: {
 
   app.post('/api/demo/reset', async (req, reply) => {
     if (!requireAdmin(req, reply)) return reply;
-    vendor.reset();
-    detector.reset();
-    detector.seedBaseline(ENDPOINT_KEY, makeSeedSamples(), 200);
-    proxy.resetAll();
-    escalationBot.reset();
-    surgery.reset();
-    events.length = 0;
-    lastResponse = null;
-    seenTransformHeader = false;
-    seenSemantic100x = false;
-    seenNoRetry = false;
-    drainV1Count = 0;
-    drainV2Count = 0;
-    drainDays = 0;
-    pushEvent({
+    const session = resolveSession(req, reply);
+    if (!session) return reply;
+    session.demoGeneration++;
+    session.vendor.reset();
+    session.detector.reset();
+    session.detector.seedBaseline(ENDPOINT_KEY, makeSeedSamples(), 200);
+    session.proxy.resetAll();
+    session.proxy.setMode('enforce');
+    session.escalationBot.reset();
+    session.surgery.reset();
+    session.events.length = 0;
+    session.lastResponse = null;
+    session.seenTransformHeader = false;
+    session.seenSemantic100x = false;
+    session.seenNoRetry = false;
+    session.drainV1Count = 0;
+    session.drainV2Count = 0;
+    session.drainDays = 0;
+    pushSessionEvent(session, {
       id: `reset_${Date.now().toString(36)}`,
       timestamp: new Date().toISOString(),
       level: 'INFO',
       stage: 'proxy',
       message: 'Demo reset to Act 0 — 50 USD + 50 JPY healthy baseline seeded (no OpenAPI spec)',
     });
-    persistNow();
-    const snap = buildSnapshot();
-    broadcastState();
+    persistNow(session);
+    const snap = buildSnapshot(session);
+    broadcastState(session);
     return snap;
   });
 
   // Serve built React UI if present; return JSON 404 for unknown /api/* paths
   const distDir = options?.staticDistDir ?? resolve(ROOT_DIR, 'dist/web');
   if (existsSync(distDir)) {
-    await app.register(fastifyStatic, { root: distDir, prefix: '/' });
+    await app.register(fastifyStatic, {
+      root: distDir,
+      prefix: '/',
+      setHeaders: (res, filePath) => {
+        if (/[/\\]assets[/\\]/.test(filePath)) {
+          res.header('Cache-Control', 'public, max-age=31536000, immutable');
+        } else {
+          res.header('Cache-Control', 'public, max-age=0');
+        }
+      },
+    });
     app.setNotFoundHandler((req, reply) => {
       if (req.url.startsWith('/api/')) {
         return reply.code(404).send({
@@ -1070,7 +1361,7 @@ export async function createControlPlaneServer(options?: {
     });
   }
 
-  pushEvent({
+  pushSessionEvent(defaultSession, {
     id: 'init_1',
     timestamp: new Date().toISOString(),
     level: 'INFO',
@@ -1093,7 +1384,7 @@ export async function createControlPlaneServer(options?: {
       closed = true;
       // CRITICAL: Fastify's app.close() waits for keep-alive sockets BEFORE running onClose hooks!
       // Tear down SSE timers/streams FIRST to prevent a 30s+ shutdown deadlock.
-      cleanupSseClients();
+      await sessions.closeAll();
       app.server.closeAllConnections?.();
       await app.close();
       await vendor.close();
