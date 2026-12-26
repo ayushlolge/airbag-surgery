@@ -11,6 +11,12 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
   const [cmd = 'help', arg1] = argv;
 
   if (cmd === 'check-policy') {
+    if (arg1 === '--help' || arg1 === '-h') {
+      return {
+        exitCode: 0,
+        output: 'Usage: airbag check-policy [file]\n  Validate airbag.policy.yaml schema (default: airbag.policy.yaml)',
+      };
+    }
     const target = resolve(process.cwd(), arg1 ?? 'airbag.policy.yaml');
     try {
       const policy = loadPolicy(target);
@@ -30,6 +36,12 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
   }
 
   if (cmd === 'audit-diff') {
+    if (arg1 === '--help' || arg1 === '-h') {
+      return {
+        exitCode: 0,
+        output: 'Usage: airbag audit-diff <path-to-unified-diff>\n  Run deterministic Anti-Gaming Gate against a unified git diff',
+      };
+    }
     if (!arg1) {
       return { exitCode: 2, output: 'Usage: airbag audit-diff <path-to-unified-diff>' };
     }

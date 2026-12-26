@@ -42,7 +42,8 @@ export function escapeUntrustedMarkdown(text: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/@([A-Za-z0-9_\-]+)/g, '@\u200b$1');
+    .replace(/@([A-Za-z0-9_\-]+)/g, '@\u200b$1')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)');
 }
 
 export class EscalationBot {
@@ -53,6 +54,10 @@ export class EscalationBot {
   private readonly onWebhookFailure?: (info: { issueNumber: number; endpointKey: string; reason: string }) => void;
   private readonly octokit?: Octokit;
   private readonly issuesBySignature = new Map<string, EscalationIssue>();
+  private readonly inFlightBySignature = new Map<
+    string,
+    Promise<{ issue: EscalationIssue; deduplicated: boolean; rateLimited?: boolean }>
+  >();
   private readonly endpointIssueTimestamps = new Map<string, number[]>();
   private nextIssueNumber = 1;
 
@@ -142,113 +147,142 @@ export class EscalationBot {
       return { issue: existing, deduplicated: true };
     }
 
-    // 2. Per-endpoint hourly cap (OWASP LLM10)
-    if (this.isRateLimited(drift.endpointKey, nowMs)) {
-      const fallbackNumber = this.nextIssueNumber++;
-      const limited: EscalationIssue = {
-        issueId: `rate_limited_${fallbackNumber}`,
-        number: fallbackNumber,
+    // 1b. Coalesce concurrent identical escalations before the first await.
+    const inFlight = this.inFlightBySignature.get(drift.signature);
+    if (inFlight) {
+      const res = await inFlight;
+      const settled = this.issuesBySignature.get(drift.signature);
+      if (settled) {
+        settled.occurrences++;
+        settled.lastSeenAt = new Date().toISOString();
+        if (deadLetter) settled.deadLetterId = deadLetter.id;
+        return { issue: settled, deduplicated: true };
+      }
+      return { ...res, deduplicated: true };
+    }
+
+    const run = async (): Promise<{ issue: EscalationIssue; deduplicated: boolean; rateLimited?: boolean }> => {
+      // 2. Per-endpoint hourly cap (OWASP LLM10)
+      if (this.isRateLimited(drift.endpointKey, nowMs)) {
+        const fallbackNumber = this.nextIssueNumber++;
+        const limited: EscalationIssue = {
+          issueId: `rate_limited_${fallbackNumber}`,
+          number: fallbackNumber,
+          signature: drift.signature,
+          endpointKey: drift.endpointKey,
+          title: escapeUntrustedMarkdown(`[Rate-Limited] ${drift.endpointKey} ${drift.kind}`),
+          bodyMarkdown: escapeUntrustedMarkdown(`Hourly cap reached for ${drift.endpointKey}. ${reason}`),
+          reason,
+          severity: drift.severity === 'CRITICAL' ? 'CRITICAL' : 'WARNING',
+          occurrences: 1,
+          firstSeenAt: nowIso,
+          lastSeenAt: nowIso,
+          status: 'open',
+          mode: 'local',
+          url: `#rate-limited-${fallbackNumber}`,
+          deadLetterId: deadLetter?.id,
+        };
+        return { issue: limited, deduplicated: false, rateLimited: true };
+      }
+
+      const safeTitle = escapeUntrustedMarkdown(
+        `[Airbag ${drift.severity}] ${drift.endpointKey}: ${drift.kind}${drift.semanticDetails?.ratio ? ` (${drift.semanticDetails.ratio}x)` : ''}`
+      );
+      const bodyMarkdown = this.buildBody(drift, reason, deadLetter);
+
+      let mode: 'github' | 'local' = 'local';
+      let issueNumber = this.nextIssueNumber++;
+      let url = `#issue-${issueNumber}`;
+
+      if (this.octokit && this.github) {
+        try {
+          const created = await this.octokit.issues.create({
+            owner: this.github.owner,
+            repo: this.github.repo,
+            title: safeTitle,
+            body: bodyMarkdown,
+            labels: ['airbag-escalation', 'do-not-auto-heal'],
+          });
+          mode = 'github';
+          issueNumber = created.data.number;
+          url = created.data.html_url;
+        } catch {
+          // Offline / Wi-Fi drop fallback: keep structured local issue so demo never crashes.
+          mode = 'local';
+        }
+      }
+
+      const issue: EscalationIssue = {
+        issueId: `issue_${issueNumber}`,
+        number: issueNumber,
         signature: drift.signature,
         endpointKey: drift.endpointKey,
-        title: `[Rate-Limited] ${drift.endpointKey} ${drift.kind}`,
-        bodyMarkdown: escapeUntrustedMarkdown(`Hourly cap reached for ${drift.endpointKey}. ${reason}`),
+        title: safeTitle,
+        bodyMarkdown,
         reason,
         severity: drift.severity === 'CRITICAL' ? 'CRITICAL' : 'WARNING',
         occurrences: 1,
         firstSeenAt: nowIso,
         lastSeenAt: nowIso,
         status: 'open',
-        mode: 'local',
-        url: `#rate-limited-${fallbackNumber}`,
+        mode,
+        url,
         deadLetterId: deadLetter?.id,
       };
-      return { issue: limited, deduplicated: false, rateLimited: true };
-    }
 
-    const safeTitle = escapeUntrustedMarkdown(
-      `[Airbag ${drift.severity}] ${drift.endpointKey}: ${drift.kind}${drift.semanticDetails?.ratio ? ` (${drift.semanticDetails.ratio}x)` : ''}`
-    );
-    const bodyMarkdown = this.buildBody(drift, reason, deadLetter);
-
-    let mode: 'github' | 'local' = 'local';
-    let issueNumber = this.nextIssueNumber++;
-    let url = `#issue-${issueNumber}`;
-
-    if (this.octokit && this.github) {
-      try {
-        const created = await this.octokit.issues.create({
-          owner: this.github.owner,
-          repo: this.github.repo,
-          title: safeTitle,
-          body: bodyMarkdown,
-          labels: ['airbag-escalation', 'do-not-auto-heal'],
-        });
-        mode = 'github';
-        issueNumber = created.data.number;
-        url = created.data.html_url;
-      } catch {
-        // Offline / Wi-Fi drop fallback: keep structured local issue so demo never crashes.
-        mode = 'local';
+      if (!this.issuesBySignature.has(drift.signature) && this.issuesBySignature.size >= this.maxTrackedIssues) {
+        const oldest = this.issuesBySignature.keys().next().value;
+        if (oldest !== undefined) this.issuesBySignature.delete(oldest);
       }
-    }
+      this.issuesBySignature.set(drift.signature, issue);
+      if (!this.endpointIssueTimestamps.has(drift.endpointKey) && this.endpointIssueTimestamps.size >= 200) {
+        const oldestEp = this.endpointIssueTimestamps.keys().next().value;
+        if (oldestEp !== undefined) this.endpointIssueTimestamps.delete(oldestEp);
+      }
+      const history = this.endpointIssueTimestamps.get(drift.endpointKey) ?? [];
+      history.push(nowMs);
+      this.endpointIssueTimestamps.set(drift.endpointKey, history);
 
-    const issue: EscalationIssue = {
-      issueId: `issue_${issueNumber}`,
-      number: issueNumber,
-      signature: drift.signature,
-      endpointKey: drift.endpointKey,
-      title: safeTitle,
-      bodyMarkdown,
-      reason,
-      severity: drift.severity === 'CRITICAL' ? 'CRITICAL' : 'WARNING',
-      occurrences: 1,
-      firstSeenAt: nowIso,
-      lastSeenAt: nowIso,
-      status: 'open',
-      mode,
-      url,
-      deadLetterId: deadLetter?.id,
+      // Send outbound alert webhook ONLY on newly created issues (never on deduplicated repeats!)
+      if (this.alertWebhook) {
+        const webhookResult = await sendAlertWebhook(this.alertWebhook, {
+          issueNumber: issue.number,
+          title: issue.title,
+          severity: issue.severity,
+          endpointKey: escapeUntrustedMarkdown(issue.endpointKey),
+          reason: escapeUntrustedMarkdown(reason),
+          url: issue.url,
+        });
+        if (!webhookResult.sent) {
+          this.onWebhookFailure?.({
+            issueNumber: issue.number,
+            endpointKey: escapeUntrustedMarkdown(issue.endpointKey),
+            reason: webhookResult.reason ?? 'unknown webhook delivery error',
+          });
+        }
+      }
+
+      return { issue, deduplicated: false };
     };
 
-    if (!this.issuesBySignature.has(drift.signature) && this.issuesBySignature.size >= this.maxTrackedIssues) {
-      const oldest = this.issuesBySignature.keys().next().value;
-      if (oldest !== undefined) this.issuesBySignature.delete(oldest);
-    }
-    this.issuesBySignature.set(drift.signature, issue);
-    if (!this.endpointIssueTimestamps.has(drift.endpointKey) && this.endpointIssueTimestamps.size >= 200) {
-      const oldestEp = this.endpointIssueTimestamps.keys().next().value;
-      if (oldestEp !== undefined) this.endpointIssueTimestamps.delete(oldestEp);
-    }
-    const history = this.endpointIssueTimestamps.get(drift.endpointKey) ?? [];
-    history.push(nowMs);
-    this.endpointIssueTimestamps.set(drift.endpointKey, history);
-
-    // Send outbound alert webhook ONLY on newly created issues (never on deduplicated repeats!)
-    if (this.alertWebhook) {
-      const webhookResult = await sendAlertWebhook(this.alertWebhook, {
-        issueNumber: issue.number,
-        title: issue.title,
-        severity: issue.severity,
-        endpointKey: issue.endpointKey,
-        reason: escapeUntrustedMarkdown(reason),
-        url: issue.url,
-      });
-      if (!webhookResult.sent) {
-        this.onWebhookFailure?.({
-          issueNumber: issue.number,
-          endpointKey: issue.endpointKey,
-          reason: webhookResult.reason ?? 'unknown webhook delivery error',
-        });
+    const promise = run();
+    this.inFlightBySignature.set(drift.signature, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightBySignature.get(drift.signature) === promise) {
+        this.inFlightBySignature.delete(drift.signature);
       }
     }
-
-    return { issue, deduplicated: false };
   }
 
   hydrateIssues(issues: EscalationIssue[]): void {
     this.issuesBySignature.clear();
     let maxNum = 0;
     for (const issue of issues) {
+      if (!issue || typeof issue !== 'object' || typeof issue.signature !== 'string' || typeof issue.number !== 'number') {
+        continue;
+      }
       this.issuesBySignature.set(issue.signature, issue);
       if (issue.number > maxNum) maxNum = issue.number;
     }
@@ -268,6 +302,7 @@ export class EscalationBot {
 
   reset(): void {
     this.issuesBySignature.clear();
+    this.inFlightBySignature.clear();
     this.endpointIssueTimestamps.clear();
     this.nextIssueNumber = 1;
   }

@@ -28,6 +28,9 @@ jobs:
       - name: Typecheck (root + demo-checkout)
         run: npm run typecheck
 
+      - name: Build standalone CLI
+        run: npm run build:cli
+
       - name: Unit & E2E tests
         run: npx vitest run --no-file-parallelism
 

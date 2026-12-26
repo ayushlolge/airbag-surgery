@@ -40,18 +40,29 @@ const REDACTED_FIELD_KEYS = new Set([
   'airbag_admin_token',
 ]);
 
-function sanitizeFields(fields?: Record<string, unknown>): Record<string, unknown> {
-  if (!fields) return {};
+function sanitizeValue(value: unknown, depth: number, seen: WeakSet<object>): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth >= 6) return '[MAX_DEPTH]';
+  if (seen.has(value)) return '[CIRCULAR]';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeValue(item, depth + 1, seen));
+  }
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(fields)) {
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     if (REDACTED_FIELD_KEYS.has(k.toLowerCase())) {
       out[k] = '[REDACTED]';
       continue;
     }
-    out[k] = v;
+    out[k] = sanitizeValue(v, depth + 1, seen);
   }
   return out;
+}
+
+function sanitizeFields(fields?: Record<string, unknown>): Record<string, unknown> {
+  if (!fields) return {};
+  return sanitizeValue(fields, 0, new WeakSet<object>()) as Record<string, unknown>;
 }
 
 export function createLogger(
@@ -93,8 +104,9 @@ export function formatOverheadHistogramPrometheus(
   metricName = 'airbag_proxy_overhead_ms'
 ): string[] {
   const counts = OVERHEAD_BUCKETS_MS.map(() => 0);
+  const finite = samplesMs.filter((s) => Number.isFinite(s) && s >= 0);
   let sum = 0;
-  for (const s of samplesMs) {
+  for (const s of finite) {
     sum += s;
     for (let i = 0; i < OVERHEAD_BUCKETS_MS.length; i++) {
       if (s <= OVERHEAD_BUCKETS_MS[i]!) counts[i]!++;
@@ -104,9 +116,9 @@ export function formatOverheadHistogramPrometheus(
     `# HELP ${metricName} Proxy processing overhead histogram in milliseconds (excluding upstream RTT).`,
     `# TYPE ${metricName} histogram`,
     ...OVERHEAD_BUCKETS_MS.map((le, i) => `${metricName}_bucket{le="${le}"} ${counts[i]}`),
-    `${metricName}_bucket{le="+Inf"} ${samplesMs.length}`,
+    `${metricName}_bucket{le="+Inf"} ${finite.length}`,
     `${metricName}_sum ${Number(sum.toFixed(3))}`,
-    `${metricName}_count ${samplesMs.length}`,
+    `${metricName}_count ${finite.length}`,
   ];
   return lines;
 }

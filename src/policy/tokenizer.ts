@@ -9,11 +9,19 @@ const SENSITIVE_HEADERS = new Set([
   'x-auth-token',
   'stripe-signature',
   'x-hub-signature-256',
+  'private-token',
+  'x-gitlab-token',
+  'x-amz-security-token',
+  'x-webhook-secret',
+  'x-access-token',
 ]);
 
 const PHONE_REGEX = /^\+?[\d(][\d\-\s()]{6,}\d$/;
+const EMBEDDED_PHONE_REGEX = /(?<![\w.])\+\d[\d\s\-()]{6,}\d(?!\w)/g;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const SECRET_PATTERN = /(Bearer\s+[A-Za-z0-9._\-]{8,}|sk_[A-Za-z0-9_]{8,}|ghp_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_\-]{10,}|eyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+)/g;
+const EMBEDDED_EMAIL_REGEX = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g;
+const EMBEDDED_PAN_REGEX = /(?<!\d)(?:\d[\s\-]?){12,18}\d(?!\d)/g;
+const SECRET_PATTERN = /(Bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=]{8,}|sk[-_][A-Za-z0-9_\-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_\-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{8,}|eyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*)/gi;
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?Z?)?$/;
 const NUMERIC_STR_REGEX = /^\d{13,}$/;
 
@@ -124,19 +132,47 @@ export class PiiTokenizer {
       return { value: `${this.hmacHex(out.toLowerCase(), 8)}@tokenized.invalid`, redacted: true };
     }
 
-    if (isPhoneCandidate(out)) {
-      return { value: this.tokenizePhone(out), redacted: true };
-    }
-
-    // Luhn PAN check (only when key is NOT an ID/sequence field).
+    // Luhn PAN check runs BEFORE phone tokenization so 13-15 digit PANs (e.g. Amex) never leak as phones.
+    // Only bypass Luhn on *_seq/*_id keys when the value is bare digits (never formatted hyphenated/spaced PANs).
     const compactDigits = out.replace(/[\s\-]/g, '');
     if (
-      !isIdKeyName(keyName) &&
+      !/^\s*\+/.test(out) &&
       /^\d{13,19}$/.test(compactDigits) &&
       passesLuhn(compactDigits)
     ) {
       return { value: '[REDACTED_PAN]', redacted: true };
     }
+
+    if (isPhoneCandidate(out)) {
+      return { value: this.tokenizePhone(out), redacted: true };
+    }
+
+    // Unanchored prose redaction: embedded emails, Luhn PANs, and international phones inside free text.
+    const replacedEmails = out.replace(EMBEDDED_EMAIL_REGEX, (email) => {
+      redacted = true;
+      return `${this.hmacHex(email.toLowerCase(), 8)}@tokenized.invalid`;
+    });
+    out = replacedEmails;
+
+    const replacedPans = out.replace(EMBEDDED_PAN_REGEX, (candidate) => {
+      const digits = candidate.replace(/[\s\-]/g, '');
+      if (digits.length >= 13 && digits.length <= 19 && passesLuhn(digits)) {
+        redacted = true;
+        return '[REDACTED_PAN]';
+      }
+      return candidate;
+    });
+    out = replacedPans;
+
+    const replacedPhones = out.replace(EMBEDDED_PHONE_REGEX, (phone) => {
+      const digits = phone.replace(/\D/g, '');
+      if (digits.length >= 7 && digits.length <= 15) {
+        redacted = true;
+        return this.tokenizePhone(phone);
+      }
+      return phone;
+    });
+    out = replacedPhones;
 
     return { value: out, redacted };
   }

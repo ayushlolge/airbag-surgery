@@ -12,12 +12,29 @@ const SafePathSchema = z.string().min(1).refine(isSafePath, {
   message: 'Path cannot contain empty or prototype-polluting segments (__proto__, constructor, prototype)',
 });
 
+const CONTROL_CHARS_RE = /[\r\n\x00-\x1f\x7f]/;
+
+/**
+ * Strict relative route path check: single leading '/', no protocol-relative '//',
+ * no path traversal '..' segments, no backslashes, and no CRLF/control chars.
+ */
+export function isSafeRoutePath(path: string): boolean {
+  if (!path.startsWith('/') || path.startsWith('//')) return false;
+  if (CONTROL_CHARS_RE.test(path) || path.includes('\\')) return false;
+  const pathname = path.split('?')[0] ?? path;
+  return pathname.split('/').every((seg) => seg !== '..');
+}
+
+const SafeRoutePathSchema = z.string().min(1).refine(isSafeRoutePath, {
+  message: 'Route path must start with a single "/" and contain no "//", "..", backslashes, or control characters',
+});
+
 const AirbagOpSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('unwrap'), from: SafePathSchema }),
   z.object({ op: z.literal('rename'), from: SafePathSchema, to: SafePathSchema }),
   z.object({ op: z.literal('move_path'), from: SafePathSchema, to: SafePathSchema }),
   z.object({ op: z.literal('pick'), keys: z.array(SafePathSchema).min(1) }),
-  z.object({ op: z.literal('route_map'), to_path: z.string().startsWith('/') }),
+  z.object({ op: z.literal('route_map'), to_path: SafeRoutePathSchema }),
   z.object({
     op: z.literal('default_null_opt'),
     path: SafePathSchema,
@@ -33,7 +50,7 @@ export const CompiledShimRuleSchema = z.object({
   endpoint: z.string().min(1),
   route_rewrite: z
     .object({
-      to_path: z.string().startsWith('/'),
+      to_path: SafeRoutePathSchema,
       allowlisted_host_only: z.literal(true),
     })
     .optional(),
@@ -73,7 +90,7 @@ function isRawIntSentinel(val: unknown): val is RawIntSentinel {
     val !== null &&
     typeof val === 'object' &&
     RAW_INT_SENTINELS.has(val) &&
-    UNSAFE_INT_RE.test((val as RawIntSentinel).__airbagRawInt)
+    RAW_NUM_RE.test((val as RawIntSentinel).__airbagRawInt)
   );
 }
 
@@ -164,6 +181,8 @@ export function hasDuplicateJsonKeys(text: string): boolean {
 }
 
 const UNSAFE_INT_RE = /^-?\d+$/;
+const UNSAFE_DEC_INT_RE = /^-?\d+\.0+$/;
+const RAW_NUM_RE = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
 function stringifyPreservingRawInts(value: unknown): string {
   const nonce = randomBytes(8).toString('hex');
@@ -184,8 +203,25 @@ function stringifyPreservingRawInts(value: unknown): string {
   const placeholderRe = new RegExp(`"${placeholderPrefix}(\\d+)__"`, 'g');
   return serialized.replace(placeholderRe, (_match, idxStr: string) => {
     const raw = placeholders[Number(idxStr)] ?? '0';
-    return UNSAFE_INT_RE.test(raw) ? raw : '0';
+    return RAW_NUM_RE.test(raw) ? raw : '0';
   });
+}
+
+function stripForbiddenKeysPreservingSentinels(val: unknown): void {
+  if (isRawIntSentinel(val)) return;
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) stripForbiddenKeysPreservingSentinels(val[i]);
+    return;
+  }
+  if (isPlainObject(val)) {
+    for (const k of Object.keys(val)) {
+      if (FORBIDDEN_PATH_SEGMENTS.has(k)) {
+        delete val[k];
+      } else {
+        stripForbiddenKeysPreservingSentinels(val[k]);
+      }
+    }
+  }
 }
 
 function normalizeForDownstream(val: unknown): unknown {
@@ -214,8 +250,16 @@ export function parseJsonLosslessCheck(rawJsonText: string): {
 } {
   const dup = hasDuplicateJsonKeys(rawJsonText);
   const parsed = JSON.parse(rawJsonText, (_key, value, context) => {
-    if (typeof value === 'number' && !Number.isSafeInteger(value) && context?.source && UNSAFE_INT_RE.test(context.source)) {
-      return context.source;
+    if (typeof value === 'number' && context?.source) {
+      if (!Number.isFinite(value) && RAW_NUM_RE.test(context.source)) {
+        return context.source;
+      }
+      if (!Number.isSafeInteger(value) && UNSAFE_INT_RE.test(context.source)) {
+        return context.source;
+      }
+      if (!Number.isSafeInteger(value) && UNSAFE_DEC_INT_RE.test(context.source)) {
+        return context.source.replace(/\.0+$/, '');
+      }
     }
     return value;
   });
@@ -223,12 +267,22 @@ export function parseJsonLosslessCheck(rawJsonText: string): {
 }
 
 function parseWithRawSentinels(rawJsonText: string): unknown {
-  return JSON.parse(rawJsonText, (_key, value, context) => {
-    if (typeof value === 'number' && !Number.isSafeInteger(value) && context?.source && UNSAFE_INT_RE.test(context.source)) {
-      return createRawIntSentinel(context.source);
+  const parsed = JSON.parse(rawJsonText, (_key, value, context) => {
+    if (typeof value === 'number' && context?.source) {
+      if (!Number.isFinite(value) && RAW_NUM_RE.test(context.source)) {
+        return createRawIntSentinel(context.source);
+      }
+      if (!Number.isSafeInteger(value) && UNSAFE_INT_RE.test(context.source)) {
+        return createRawIntSentinel(context.source);
+      }
+      if (!Number.isSafeInteger(value) && UNSAFE_DEC_INT_RE.test(context.source)) {
+        return createRawIntSentinel(context.source);
+      }
     }
     return value;
   });
+  stripForbiddenKeysPreservingSentinels(parsed);
+  return parsed;
 }
 
 function getNestedValue(obj: Record<string, unknown>, path: string): { found: boolean; value: unknown } {
@@ -346,6 +400,16 @@ export function applyResponseOps(
       const src = getNestedValue(current, op.from);
       if (!src.found) {
         return { ok: false, reason: 'op_failed', detail: `Source path "${op.from}" missing for move_path` };
+      }
+      if (op.from === op.to) {
+        appliedOps.push(`move_path:${op.from}->${op.to}`);
+        continue;
+      }
+      if (op.to.startsWith(`${op.from}.`) || op.from.startsWith(`${op.to}.`)) {
+        return { ok: false, reason: 'op_failed', detail: `Cannot move "${op.from}" into ancestor/descendant "${op.to}"` };
+      }
+      if (getNestedValue(current, op.to).found) {
+        return { ok: false, reason: 'op_failed', detail: `Target path "${op.to}" already exists; refusing silent clobber` };
       }
       setNestedValue(current, op.to, src.value);
       deleteNestedKey(current, op.from);

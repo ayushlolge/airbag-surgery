@@ -126,6 +126,7 @@ export function planAstMigration(input: {
   const untypedBoundariesFlagged: string[] = [...skippedNestedMoves];
   const touched = new Set<string>();
   const propSigMatches: Array<{ file: string; start: number; end: number; oldName: string; nextName: string; line: number; owner: string }> = [];
+  const pendingAccessEdits: Array<{ oldName: string; edit: SpanEdit }> = [];
 
   for (const sourceFile of program.getSourceFiles()) {
     if (sourceFile.isDeclarationFile) continue;
@@ -178,14 +179,29 @@ export function planAstMigration(input: {
               `${relPath}:${lineNumberOf(sourceFile, node.getStart(sourceFile))} untyped receiver for .${oldName} (skipped)`
             );
           } else if (typeHasProperty(checker, recvType, oldName)) {
-            recordEdit(
-              node.name.getStart(sourceFile),
-              node.name.getEnd(),
-              nextName,
-              `Rename typed property access .${oldName} -> .${nextName}`
-            );
+            pendingAccessEdits.push({
+              oldName,
+              edit: {
+                file: relPath,
+                start: node.name.getStart(sourceFile),
+                end: node.name.getEnd(),
+                replacement: nextName,
+                rationale: `Rename typed property access .${oldName} -> .${nextName}`,
+              },
+            });
           }
         }
+      }
+
+      // 2b. Flag computed string-literal property accesses (`charge['user_phone']`)
+      if (
+        ts.isElementAccessExpression(node) &&
+        ts.isStringLiteral(node.argumentExpression) &&
+        renameMap.has(node.argumentExpression.text)
+      ) {
+        untypedBoundariesFlagged.push(
+          `${relPath}:${lineNumberOf(sourceFile, node.getStart(sourceFile))} computed property access ['${node.argumentExpression.text}'] (skipped)`
+        );
       }
 
       // 3. Destructured bindings (`const { user_phone } = charge;` AND `{ user_phone: p } = charge;`)
@@ -247,14 +263,15 @@ export function planAstMigration(input: {
         }
       }
 
-      // 4. Route path updates inside string literals & template head/middle/tail with boundary check
+      // 4. Route path updates inside URL-shaped string literals & template segments with boundary check
       if (routeRewrite) {
-        const routeRe = new RegExp(
-          `(^|/)${routeRewrite.fromPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/^\//, '')}(?=$|[/?#\`])`
-        );
+        const escapedFrom = routeRewrite.fromPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/^\//, '');
+        const routeRe = new RegExp(`(^|/)${escapedFrom}(?=$|[/?#\`])`);
+        const isUrlShaped = (s: string) =>
+          s.startsWith('/') || /^https?:\/\//i.test(s) || s === routeRewrite.fromPath;
         if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
           const text = node.text;
-          if (routeRe.test(text)) {
+          if (isUrlShaped(text) && routeRe.test(text)) {
             const innerStart = node.getStart(sourceFile) + 1;
             const innerEnd = node.getEnd() - 1;
             const replaced = text.replace(routeRe, (_m, lead: string) => `${lead}${routeRewrite.toPath.replace(/^\//, '')}`);
@@ -267,16 +284,22 @@ export function planAstMigration(input: {
           }
         } else if (ts.isTemplateHead(node) || ts.isTemplateTail(node) || ts.isTemplateMiddle(node)) {
           const rawText = sourceFile.text.slice(node.getStart(sourceFile), node.getEnd());
-          const match = rawText.match(routeRe);
-          if (match && match.index !== undefined) {
-            const lead = match[1] ?? '';
-            const absStart = node.getStart(sourceFile) + match.index;
-            recordEdit(
-              absStart,
-              absStart + match[0].length,
-              `${lead}${routeRewrite.toPath.replace(/^\//, '')}`,
-              `Update template route ${routeRewrite.fromPath} -> ${routeRewrite.toPath}`
-            );
+          const innerStartOffset = ts.isTemplateHead(node) ? 1 : 1; // skip ` or }
+          const inner = rawText.slice(innerStartOffset);
+          const urlTemplateOk =
+            inner.startsWith('/') || /^https?:\/\//i.test(inner);
+          if (urlTemplateOk) {
+            const match = rawText.match(routeRe);
+            if (match && match.index !== undefined) {
+              const lead = match[1] ?? '';
+              const absStart = node.getStart(sourceFile) + match.index;
+              recordEdit(
+                absStart,
+                absStart + match[0].length,
+                `${lead}${routeRewrite.toPath.replace(/^\//, '')}`,
+                `Update template route ${routeRewrite.fromPath} -> ${routeRewrite.toPath}`
+              );
+            }
           }
         }
       }
@@ -297,9 +320,11 @@ export function planAstMigration(input: {
     arr.push(m);
     sigByOld.set(m.oldName, arr);
   }
+  const ambiguousOldNames = new Set<string>();
   for (const [oldName, matches] of sigByOld.entries()) {
     const owners = new Set(matches.map((m) => m.owner));
     if (owners.size > 1) {
+      ambiguousOldNames.add(oldName);
       for (const m of matches) {
         untypedBoundariesFlagged.push(
           `${m.file}:${m.line} ambiguous interface property ${m.owner}.${oldName} (${owners.size} interfaces share name — skipped)`
@@ -317,6 +342,16 @@ export function planAstMigration(input: {
       });
       touched.add(m.file);
     }
+  }
+  for (const item of pendingAccessEdits) {
+    if (ambiguousOldNames.has(item.oldName)) {
+      untypedBoundariesFlagged.push(
+        `${item.edit.file} skipped .${item.oldName} access because owning interface signature is ambiguous`
+      );
+      continue;
+    }
+    edits.push(item.edit);
+    touched.add(item.edit.file);
   }
 
   return {
@@ -360,6 +395,17 @@ export function applySpanEdits(
     const sorted = [...fileEdits].sort((a, b) => b.start - a.start || b.end - a.end);
     let lastEdit: SpanEdit | null = null;
     for (const e of sorted) {
+      if (
+        !Number.isInteger(e.start) ||
+        !Number.isInteger(e.end) ||
+        e.start < 0 ||
+        e.end < e.start ||
+        e.end > content.length
+      ) {
+        throw new Error(
+          `Out-of-bounds AST edit span in ${relFile}: [${e.start},${e.end}] (file length ${content.length})`
+        );
+      }
       if (lastEdit && e.end > lastEdit.start) {
         if (e.start === lastEdit.start && e.end === lastEdit.end && e.replacement === lastEdit.replacement) {
           continue; // deduplicate identical span

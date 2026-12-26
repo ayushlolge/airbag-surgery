@@ -33,7 +33,11 @@ interface NumericSeries {
 const MAX_NUMERIC_SERIES_SAMPLES = 500;
 const DEFAULT_MAX_LEAF_DEPTH = 6;
 const MAX_ARRAY_OBJECT_SAMPLES = 3;
+const MAX_EXTRACTED_LEAVES = 256;
 const ERROR_KEYS = ['error', 'errors', 'err', 'failure'] as const;
+const ERROR_STATUS_RE = /^(error|err|failed|failure|declined|rejected|denied|fault|exception|invalid)$/i;
+const MONEY_OR_AMOUNT_KEY_RE = /(?:^|_)(amount|price|cost|total|fee|tax|balance|subtotal|discount|payout|charge|refund|sum)(?:$|_)/i;
+const DIGIT_EPOCH_STR_RE = /^\d{15,20}$/;
 const PHONE_FORMAT_RE = /^\+?[\d(][\d\-\s()]{6,}\d$/;
 const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?Z?)?$/;
@@ -105,6 +109,7 @@ function extractLeaves(
   maxDepth = DEFAULT_MAX_LEAF_DEPTH
 ): Record<string, LeafSchema> {
   for (const [key, val] of Object.entries(obj)) {
+    if (Object.keys(out).length >= MAX_EXTRACTED_LEAVES) break;
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     const fullPath = prefix ? `${prefix}.${key}` : key;
     if (isPlainObject(val) && depth < maxDepth) {
@@ -207,6 +212,7 @@ function collectFlatLeafEntries(
   maxDepth = DEFAULT_MAX_LEAF_DEPTH
 ): Array<[string, unknown]> {
   for (const [k, v] of Object.entries(obj)) {
+    if (out.length >= MAX_EXTRACTED_LEAVES) break;
     if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     const fullPath = prefix ? `${prefix}.${k}` : k;
     if (isPlainObject(v) && depth < maxDepth) {
@@ -295,23 +301,27 @@ export class DriftDetector {
     }
 
     for (const [key, val] of collectFlatLeafEntries(obj, '', 0, [], this.maxLeafDepth)) {
+      const leafKey = key.includes('.') ? key.slice(key.lastIndexOf('.') + 1) : key;
       if (typeof val === 'number' && Number.isFinite(val)) {
-        // Epoch baseline tracking
-        const epoch = detectEpochUnit(val, cfg.epochYearRange);
-        if (epoch && !epEpochs.has(key)) {
-          epEpochs.set(key, epoch.unit);
+        // Epoch baseline tracking: skip money/amount keys so B2B invoice amounts never suppress magnitude checks.
+        if (!MONEY_OR_AMOUNT_KEY_RE.test(leafKey)) {
+          const epoch = detectEpochUnit(val, cfg.epochYearRange);
+          if (epoch && !epEpochs.has(key)) {
+            epEpochs.set(key, epoch.unit);
+          }
         }
 
-        // Magnitude tracking (skip refunds <= 0)
-        if (val > 0) {
+        // Magnitude tracking (skip only 0; track Math.abs so refund scale shifts are caught)
+        if (val !== 0) {
+          const absVal = Math.abs(val);
           const statKey = `${endpointKey}|${key}|${stratum}`;
           let series = this.numericStats.get(statKey);
           if (!series) {
             series = { values: [], nonIntegerCount: 0 };
             this.numericStats.set(statKey, series);
           }
-          series.values.push(val);
-          if (!Number.isInteger(val)) series.nonIntegerCount++;
+          series.values.push(absVal);
+          if (!Number.isInteger(absVal)) series.nonIntegerCount++;
           // Bounded sliding window so long-running processes never leak memory.
           if (series.values.length > MAX_NUMERIC_SERIES_SAMPLES) {
             const dropped = series.values.shift()!;
@@ -342,7 +352,18 @@ export class DriftDetector {
       throw new Error(`seedBaseline requires at least 1 sample for ${endpointKey}`);
     }
     const cfg = this.getConfig(endpointKey);
+    // Merge leaf schemas across all baseline samples so a null optional field in samples[0] never poisons the frozen schema.
     const leaves = extractLeaves(samples[0]!, cfg.epochYearRange, '', 0, {}, this.maxLeafDepth);
+    for (let i = 1; i < samples.length; i++) {
+      const sampleLeaves = extractLeaves(samples[i]!, cfg.epochYearRange, '', 0, {}, this.maxLeafDepth);
+      for (const [path, leaf] of Object.entries(sampleLeaves)) {
+        if (!Object.hasOwn(leaves, path)) {
+          Object.defineProperty(leaves, path, { value: leaf, enumerable: true, configurable: true, writable: true });
+        } else if (leaves[path]!.type === 'null' && leaf.type !== 'null') {
+          leaves[path] = leaf;
+        }
+      }
+    }
     const fingerprint = computeFingerprint(leaves);
 
     const cohort: SchemaCohort = {
@@ -407,7 +428,13 @@ export class DriftDetector {
     }
     if (meta.statusCode >= 200 && meta.statusCode < 300) {
       for (const candidate of errorCandidates) {
-        const hasSuccessAnchor = successAnchorKeys.some((k) => readDotOrFlatValue(candidate.obj, k) !== undefined);
+        const hasSuccessAnchor = successAnchorKeys.some((k) => {
+          const val = readDotOrFlatValue(candidate.obj, k);
+          if (val === undefined || val === null || val === '' || val === false) return false;
+          if (k === 'status' && typeof val === 'string' && ERROR_STATUS_RE.test(val.trim())) return false;
+          if (k === 'amount' && val === 0) return false;
+          return true;
+        });
         if (hasSuccessAnchor) continue;
         for (const errKey of ERROR_KEYS) {
           if (Object.hasOwn(candidate.obj, errKey) && isTruthyErrorValue(candidate.obj[errKey])) {
@@ -444,11 +471,12 @@ export class DriftDetector {
     }
 
     // 2. Envelope unwrap (post-unwrap relative paths for structural comparison)
-    const { envelopeKey, unwrapped } = detectEnvelopeUnwrap(
+    const { envelopeKey, envelopePath, unwrapped } = detectEnvelopeUnwrap(
       payload,
       baselineKeys,
       this.envelopeJaccardThreshold
     );
+    const envelopeChain = envelopePath.length > 0 ? envelopePath : undefined;
     const observedLeaves = extractLeaves(unwrapped, cfg.epochYearRange, '', 0, {}, this.maxLeafDepth);
     const observedFingerprint = computeFingerprint(observedLeaves);
 
@@ -519,6 +547,7 @@ export class DriftDetector {
         baselineCohortId: baseline.cohortId,
         observedCohortId: observedCohort.cohortId,
         envelopeDetected: envelopeKey,
+        envelopeChain,
         routeMovedTo: meta.routeMovedTo ?? null,
         removedPaths,
         addedPaths,
@@ -601,17 +630,18 @@ export class DriftDetector {
           }
         }
 
-        // 4b. Stratified Magnitude / Unit Scale shift (skip refunds/zeros <= 0, categorical codes & epoch-jumped keys!)
-        if (val > 0 && !NON_MAGNITUDE_KEY_RE.test(leafKey) && !epochDriftedKeys.has(key) && !epEpochs?.has(key)) {
+        // 4b. Stratified Magnitude / Unit Scale shift (track |val|, skip only 0, categorical codes & epoch-jumped keys!)
+        if (val !== 0 && !NON_MAGNITUDE_KEY_RE.test(leafKey) && !epochDriftedKeys.has(key) && !epEpochs?.has(key)) {
+          const absVal = Math.abs(val);
           const statKey = `${endpointKey}|${key}|${stratum}`;
           const series = this.numericStats.get(statKey);
           if (series && series.values.length > 0) {
             const belowFloor = series.values.length < this.minSemanticSampleFloor;
             const median = computeMedian(series.values);
             if (median > 0) {
-              const ratio = Math.max(val / median, median / val);
+              const ratio = Math.max(absVal / median, median / absVal);
               const decBefore = series.nonIntegerCount / series.values.length;
-              const decAfter = Number.isInteger(val) ? 0 : 1;
+              const decAfter = Number.isInteger(absVal) ? 0 : 1;
               const decimalDrop = decBefore > 0.4 && decAfter === 0;
               // Require either a decimal-to-integer drop (e.g. 49.99 -> 4999) OR a tight +/-5% power-of-10 match.
               const isScaleJump = ratio >= cfg.maxMedianRatio && (decimalDrop || isNearPowerOf10(ratio, 0.05));
@@ -628,6 +658,7 @@ export class DriftDetector {
                   baselineCohortId: baseline.cohortId,
                   observedCohortId: observedCohort.cohortId,
                   envelopeDetected: envelopeKey,
+                  envelopeChain,
                   routeMovedTo: meta.routeMovedTo ?? null,
                   removedPaths: [],
                   addedPaths: [],
@@ -648,6 +679,50 @@ export class DriftDetector {
               }
             }
           }
+        }
+      } else if (typeof val === 'string' && epEpochs?.has(key) && DIGIT_EPOCH_STR_RE.test(val)) {
+        // Detect JSON-stringified unsafe-int nanosecond epochs (e.g. 19-digit created_at) as CRITICAL semantic_epoch!
+        const baseEpochUnit = epEpochs.get(key)!;
+        const numericEpoch = Number(val);
+        const observedEpoch = detectEpochUnit(numericEpoch, cfg.epochYearRange);
+        const baseDiv =
+          baseEpochUnit === 'epoch_s' ? 1
+            : baseEpochUnit === 'epoch_ms' ? 1e3
+              : baseEpochUnit === 'epoch_us' ? 1e6
+                : 1e9;
+        const impliedYearUnderBase = new Date((numericEpoch / baseDiv) * 1000).getUTCFullYear();
+        const exitedEra =
+          !Number.isFinite(impliedYearUnderBase) ||
+          impliedYearUnderBase < cfg.epochYearRange[0] ||
+          impliedYearUnderBase > cfg.epochYearRange[1];
+        if (exitedEra && observedEpoch && observedEpoch.unit !== baseEpochUnit) {
+          epochDriftedKeys.add(key);
+          this.eventSeq++;
+          events.push({
+            eventId: makeEventId('evt_ep', this.eventSeq),
+            signature: makeSignature(endpointKey, 'semantic_epoch', [key, baseEpochUnit, observedEpoch.unit]),
+            endpointKey,
+            kind: 'semantic_epoch',
+            severity: 'CRITICAL',
+            timestamp: now,
+            baselineCohortId: baseline.cohortId,
+            observedCohortId: observedCohort.cohortId,
+            envelopeDetected: envelopeKey,
+            envelopeChain,
+            routeMovedTo: meta.routeMovedTo ?? null,
+            removedPaths: [],
+            addedPaths: [],
+            typeChanges: [],
+            semanticDetails: {
+              field: key,
+              observedValue: numericEpoch,
+              impliedYearBefore: Number.isFinite(impliedYearUnderBase) ? impliedYearUnderBase : undefined,
+              impliedYearAfter: observedEpoch.year,
+              sampleCount: baseline.sampleCount,
+              belowSampleFloor: false,
+            },
+            sanitizedSample: payload,
+          });
         }
       } else if (typeof val === 'string' && epEnums?.has(key)) {
         // 4c. Low-cardinality status/enum disappearance check

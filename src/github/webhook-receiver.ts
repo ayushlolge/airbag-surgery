@@ -76,11 +76,11 @@ export function parseGitHubWebhookEvent(
   if (!headBranch) {
     return { kind: 'ignored', reason: 'Missing pull_request.head.ref' };
   }
-  if (options?.baseBranch && baseBranch && baseBranch !== options.baseBranch) {
-    return { kind: 'ignored', reason: `Base branch mismatch: ${baseBranch} !== ${options.baseBranch}` };
+  if (options?.baseBranch && (!baseBranch || baseBranch !== options.baseBranch)) {
+    return { kind: 'ignored', reason: `Base branch mismatch or missing: ${baseBranch || '(empty)'} !== ${options.baseBranch}` };
   }
-  if (options?.expectedRepo && repository && repository.toLowerCase() !== options.expectedRepo.toLowerCase()) {
-    return { kind: 'ignored', reason: `Repository mismatch: ${repository} !== ${options.expectedRepo}` };
+  if (options?.expectedRepo && (!repository || repository.toLowerCase() !== options.expectedRepo.toLowerCase())) {
+    return { kind: 'ignored', reason: `Repository mismatch or missing: ${repository || '(empty)'} !== ${options.expectedRepo}` };
   }
   return { kind: 'pr_merged', prNumber, headBranch, baseBranch, repository, mergedBy };
 }

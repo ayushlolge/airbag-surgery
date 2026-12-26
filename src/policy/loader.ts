@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
+import { isSafeRoutePath } from '../shim/dsl.js';
 import {
   PolicyValidationError,
   type AirbagPolicy,
@@ -40,7 +41,9 @@ const EndpointPolicySchema = z.object({
   idempotency_header: z.string().min(1).optional(),
   min_drift_occurrences: z.number().int().min(1).max(100).optional(),
   stratify_by: z.array(z.string().min(1)).default([]),
-  known_route_aliases: z.array(z.string().startsWith('/')).default([]),
+  known_route_aliases: z.array(z.string().refine(isSafeRoutePath, {
+    message: 'known_route_aliases entries must start with a single "/" and contain no "//", "..", backslashes, or control characters',
+  })).default([]),
   safe_to_auto_shim: z.array(z.string().min(1)).default([]),
   critical_never_auto_heal: z.array(z.string().min(1)).default([]),
   semantic_invariants: SemanticInvariantsSchema,

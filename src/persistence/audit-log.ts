@@ -181,7 +181,16 @@ export class AuditLog {
     }
 
     let expectedPrev = startPrev;
-    for (const entry of toVerify) {
+    for (let i = 0; i < toVerify.length; i++) {
+      const entry = toVerify[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return {
+          valid: false,
+          checkedCount: i,
+          brokenAtSeq: i + 1,
+          reason: `Malformed non-object audit entry at index ${i + 1}`,
+        };
+      }
       const unknownKey = Object.keys(entry).find((k) => !ALLOWED_TOP_KEYS.has(k));
       if (unknownKey) {
         return {

@@ -127,14 +127,16 @@ describe('Round 3 — Real-World Chaos, Edge Cases & Precision Scenarios', () =>
     ).rejects.toThrow(/timed out/i);
   });
 
-  it('N3: detects Unicode-escaped duplicate JSON key over live proxy and refuses to transform', async () => {
+  it('N3: detects Unicode-escaped duplicate JSON key over live proxy and blocks fail-closed in enforce mode', async () => {
     const sneaky = '{"amount":49.99,"\\u0061mount":4999,"user_phone":"+1-555-0198","currency":"USD","status":"paid","charge_id":"ch_1","created_at":1735130000}';
     const { proxy } = makeProxy(vendor.url, {
       fetchImpl: async () => new Response(sneaky, { status: 200, headers: { 'content-type': 'application/json' } }),
     });
     const res = await proxy.forward({ method: 'POST', path: '/v1/charge', headers: { 'content-type': 'application/json' }, body: '{}' });
+    expect(res.status).toBe(422);
+    expect(res.blocked).toBe(true);
     expect(res.shimmed).toBe(false);
-    expect(res.headers['x-airbag-bypass']).toBe('duplicate-key');
+    expect(res.headers['x-airbag-blocked-kind']).toBe('duplicate_key');
   });
 
   it('N4: preserves Idempotency-Key replay and 422 payload-mismatch semantics through proxy', async () => {

@@ -114,6 +114,16 @@ export async function validateAlertWebhookUrlWithDns(
   return { allowed: true, url };
 }
 
+function escapeWebhookText(text: string): string {
+  return text
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/@([A-Za-z0-9_\-]+)/g, '@\u200b$1')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)');
+}
+
 export async function sendAlertWebhook(
   options: AlertWebhookOptions,
   payload: AlertWebhookPayload
@@ -131,12 +141,16 @@ export async function sendAlertWebhook(
   }
 
   const fetchImpl = options.fetchImpl ?? fetch;
+  const safeTitle = escapeWebhookText(payload.title);
+  const safeEndpoint = escapeWebhookText(payload.endpointKey);
+  const safeReason = escapeWebhookText(payload.reason);
+  const safeUrl = escapeWebhookText(payload.url);
   try {
     const res = await fetchImpl(check.url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        text: `[Airbag ${payload.severity}] #${payload.issueNumber} ${payload.title}\nEndpoint: ${payload.endpointKey}\nReason: ${payload.reason}\nLink: ${payload.url}`,
+        text: `[Airbag ${payload.severity}] #${payload.issueNumber} ${safeTitle}\nEndpoint: ${safeEndpoint}\nReason: ${safeReason}\nLink: ${safeUrl}`,
         issue: payload,
       }),
       signal: AbortSignal.timeout(options.timeoutMs ?? 5000),

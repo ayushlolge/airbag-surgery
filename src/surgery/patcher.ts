@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { CompiledShimRule } from '../shim/dsl.js';
+import { isTestPath } from './anti-gaming.js';
 
 export const StructuredFileEditSchema = z.object({
   file: z.string().min(1),
@@ -20,10 +21,10 @@ export interface PatchProposal {
 export function validateEditPathSafe(relativeFile: string, checkoutDir = 'demo-checkout'): boolean {
   const norm = relativeFile.replace(/\\/g, '/').trim();
   if (norm.startsWith('/') || norm.includes('..') || norm.includes(':')) return false;
-  if (norm.includes('.github/')) return false;
+  if (norm.toLowerCase().includes('.github/')) return false;
   const allowedPrefix = `${checkoutDir.replace(/\\/g, '/')}/src/`;
   if (!norm.startsWith(allowedPrefix)) return false;
-  if (norm.includes('/tests/') || /\.(test|spec)\.[cm]?[tj]sx?$/.test(norm)) return false;
+  if (isTestPath(norm)) return false;
   return true;
 }
 

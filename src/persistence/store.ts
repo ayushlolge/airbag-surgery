@@ -63,6 +63,78 @@ const RetiredRuleEntryZod = z.object({
   rollbackUntil: z.string().min(1),
 });
 
+const EscalationIssueZod = z.object({
+  issueId: z.string().min(1),
+  number: z.number().int().min(0),
+  signature: z.string().min(1),
+  endpointKey: z.string().min(1),
+  title: z.string(),
+  bodyMarkdown: z.string(),
+  reason: z.string(),
+  severity: z.enum(['WARNING', 'CRITICAL']),
+  occurrences: z.number().int().min(0),
+  firstSeenAt: z.string(),
+  lastSeenAt: z.string(),
+  status: z.enum(['open', 'resolved']),
+  mode: z.enum(['github', 'local']),
+  url: z.string(),
+  deadLetterId: z.string().optional(),
+});
+
+const AntiGamingViolationZod = z.object({
+  rule: z.enum([
+    'ts_suppression',
+    'any_escape',
+    'eslint_disable',
+    'python_suppression',
+    'empty_catch',
+    'test_skip',
+    'unapproved_test_edit',
+    'assertion_drop',
+  ]),
+  file: z.string(),
+  line: z.number().int(),
+  snippet: z.string(),
+});
+
+const PullRequestRecordZod = z.object({
+  prId: z.string().min(1),
+  phase: z.enum(['pr1_migrate', 'pr2_delete_shim']),
+  number: z.number().int().min(0),
+  title: z.string(),
+  branch: z.string(),
+  baseBranch: z.string(),
+  url: z.string(),
+  mode: z.enum(['github', 'local']),
+  status: z.enum(['open', 'merged', 'rejected']),
+  bodyMarkdown: z.string(),
+  diff: z.string(),
+  filesChanged: z.array(z.string()),
+  checks: z.object({
+    typecheckPassed: z.boolean(),
+    typecheckOutput: z.string(),
+    antiGamingPassed: z.boolean(),
+    antiGamingReport: z.object({
+      passed: z.boolean(),
+      violations: z.array(AntiGamingViolationZod),
+      checkedFiles: z.array(z.string()),
+      baselineAssertions: z.number().int(),
+      candidateAssertions: z.number().int(),
+    }),
+    v2ContractPassed: z.boolean(),
+    v2ContractOutput: z.string(),
+    retriesUsed: z.number().int().min(0),
+  }),
+  createdAt: z.string(),
+  rollbackUntil: z.string().optional(),
+});
+
+const VerifiedV2SamplesZod = z
+  .record(z.string(), z.array(z.record(z.string(), z.unknown())))
+  .refine((obj) => Object.keys(obj).every((k) => !FORBIDDEN_KEYS.has(k)), {
+    message: 'verifiedV2Samples contains forbidden prototype key',
+  });
+
 export interface PersistedStateSnapshot {
   version: 1;
   savedAt: string;
@@ -104,16 +176,28 @@ export class StatePersistenceStore {
         raw.detectorState !== undefined ? DetectorStateZod.safeParse(raw.detectorState) : null;
       const validDetectorState = detectorParsed?.success ? detectorParsed.data : undefined;
 
+      const samplesParsed =
+        raw.verifiedV2Samples !== undefined ? VerifiedV2SamplesZod.safeParse(raw.verifiedV2Samples) : null;
+      const validSamples: Record<string, Array<Record<string, unknown>>> = samplesParsed?.success
+        ? samplesParsed.data
+        : {};
+
+      const issuesParsed = raw.issues !== undefined ? z.array(EscalationIssueZod).safeParse(raw.issues) : null;
+      const validIssues: EscalationIssue[] = issuesParsed?.success ? issuesParsed.data : [];
+
+      const prsParsed =
+        raw.pullRequests !== undefined ? z.array(PullRequestRecordZod).safeParse(raw.pullRequests) : null;
+      const validPrs: PullRequestRecord[] = prsParsed?.success ? prsParsed.data : [];
+
       return {
         version: 1,
         savedAt: typeof raw.savedAt === 'string' ? raw.savedAt : new Date().toISOString(),
         proxyMode: raw.proxyMode === 'shadow' ? 'shadow' : 'enforce',
         activeRules: activeParsed.data,
         retiredRules: retiredParsed.data,
-        verifiedV2Samples:
-          raw.verifiedV2Samples && typeof raw.verifiedV2Samples === 'object' ? raw.verifiedV2Samples : {},
-        issues: Array.isArray(raw.issues) ? raw.issues : [],
-        pullRequests: Array.isArray(raw.pullRequests) ? raw.pullRequests : [],
+        verifiedV2Samples: validSamples,
+        issues: validIssues,
+        pullRequests: validPrs,
         detectorState: validDetectorState,
       };
     } catch {

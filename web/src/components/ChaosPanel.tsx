@@ -7,13 +7,12 @@ interface Props {
   onRunPr1: () => void;
   onRunDrain: () => void;
   onOpenSurgeryTab: () => void;
-  onReset: () => void;
 }
 
 const PRIMARY_MODES: Array<{ mode: VendorMode; name: string; desc: string; tone: 'green' | 'amber' | 'red' }> = [
-  { mode: 'v1', name: 'v1 · Healthy Baseline', desc: 'POST /v1/charge · flat JSON · USD 49.99', tone: 'green' },
-  { mode: 'v2_structural', name: 'v2 · Structural Break', desc: 'route move + data{} + customer_mobile', tone: 'amber' },
-  { mode: 'v2_semantic', name: 'v2.1 · Silent 100× Bug', desc: 'HTTP 200 · 49.99 → 4999 cents', tone: 'red' },
+  { mode: 'v1', name: 'Act 0 · Healthy Baseline (v1)', desc: 'Normal flat JSON ($49.99 USD) — baseline passes', tone: 'green' },
+  { mode: 'v2_structural', name: 'Act 1 · Structural Break (v2)', desc: 'Endpoint moved, wrapped data{}, user_phone renamed', tone: 'amber' },
+  { mode: 'v2_semantic', name: 'Act 2 · Silent 100× Bug (v2.1)', desc: 'Returns HTTP 200 with 4999 cents instead of 49.99', tone: 'red' },
 ];
 
 const EXTRA_MODES: Array<{ mode: VendorMode; label: string }> = [
@@ -30,7 +29,6 @@ export function ChaosPanel({
   onRunPr1,
   onRunDrain,
   onOpenSurgeryTab,
-  onReset,
 }: Props) {
   const { proofChecklist, activeRules, pullRequests } = snapshot;
   const hasPr1 = pullRequests.some((p) => p.phase === 'pr1_migrate');
@@ -40,7 +38,7 @@ export function ChaosPanel({
 
   const checklistRows: Array<{ label: string; done: boolean }> = [
     { label: 'No OpenAPI spec required', done: proofChecklist.noOpenApiRequired },
-    { label: 'Non-Turing 6-op DSL shim', done: proofChecklist.sixOpDslActive },
+    { label: 'Deterministic 6-op shim active', done: proofChecklist.sixOpDslActive },
     { label: 'X-Airbag-Transform-Id trace', done: proofChecklist.transformHeaderEmitted },
     { label: 'HTTP 200 100× shift blocked', done: proofChecklist.semantic100xBlocked },
     { label: 'Zero double-charge retries', done: proofChecklist.noRetryHeaderSent },
@@ -48,15 +46,22 @@ export function ChaosPanel({
     { label: 'PR #1 tsc + anti-gaming pass', done: proofChecklist.pr1TscAndAntiGamingPassed },
     { label: 'PR #2 temporary shim deleted', done: proofChecklist.pr2ShimDeleted },
   ];
+  const doneCount = checklistRows.filter((item) => item.done).length;
+  const pr1Locked = !hasPr1 && activeRules.length === 0;
+  const pr2Locked = !hasPr1 && !hasPr2;
 
   return (
-    <section className="card" aria-label="Vendor Chaos Switch">
+    <section className="card" aria-label="Vendor Chaos & Surgery">
       <div className="card-header">
-        <span className="card-title">3 · Vendor Chaos Switch</span>
+        <div>
+          <div className="step-kicker">Step 3 · Break &amp; Migrate</div>
+          <h2 className="card-heading">Vendor &amp; Surgery</h2>
+          <p className="card-sub">Simulate partner API faults, then migrate code cleanly</p>
+        </div>
         <span className="pill pill-amber">{snapshot.vendorMode}</span>
       </div>
 
-      <div className="mode-list">
+      <div className="mode-list" role="group" aria-label="Vendor simulation modes">
         {PRIMARY_MODES.map((m) => {
           const selected = snapshot.vendorMode === m.mode;
           return (
@@ -64,6 +69,7 @@ export function ChaosPanel({
               key={m.mode}
               type="button"
               disabled={busy}
+              aria-pressed={selected}
               className={`mode-btn ${selected ? `selected-${m.tone}` : ''}`}
               onClick={() => onSetMode(m.mode)}
             >
@@ -74,14 +80,18 @@ export function ChaosPanel({
         })}
       </div>
 
-      <div>
-        <div className="card-title" style={{ marginBottom: 6 }}>Additional Red-Team Modes</div>
-        <div className="btn-secondary-row">
+      <details className="drawer">
+        <summary className="drawer-summary">
+          <span>Red-Team Fault Probes ({EXTRA_MODES.length})</span>
+          <span className="mono" style={{ fontSize: 11 }}>optional</span>
+        </summary>
+        <div className="drawer-body btn-secondary-row">
           {EXTRA_MODES.map((m) => (
             <button
               key={m.mode}
               type="button"
               disabled={busy}
+              aria-pressed={snapshot.vendorMode === m.mode}
               className="btn-secondary"
               style={snapshot.vendorMode === m.mode ? { borderColor: '#f59e0b', color: '#fde68a' } : undefined}
               onClick={() => onSetMode(m.mode)}
@@ -90,51 +100,58 @@ export function ChaosPanel({
             </button>
           ))}
         </div>
-      </div>
+      </details>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        <div className="card-title">Two-Phase Surgery Actions</div>
+        <div className="card-title">Act 3 · Two-Phase Code Surgery</div>
         <button
           type="button"
-          className="btn-surgery"
-          disabled={busy || (!hasPr1 && activeRules.length === 0)}
+          className={`btn-surgery ${pr1Locked ? 'btn-disabled-locked' : ''}`}
+          disabled={busy || pr1Locked}
           onClick={() => {
             if (hasPr1) onOpenSurgeryTab();
             else onRunPr1();
           }}
         >
-          {hasPr1 ? 'View Surgery PR #1 (Opened)' : 'Run Surgery PR #1 (tsc + Anti-Game)'}
+          {pr1Locked
+            ? 'Locked · Run Act 1 Shim First'
+            : hasPr1
+              ? 'Open Surgery PR #1 (View Diff)'
+              : 'Run Surgery PR #1 (tsc + Anti-Game)'}
         </button>
         <button
           type="button"
-          className="btn-drain"
+          className={`btn-drain ${pr2Locked ? 'btn-disabled-locked' : ''}`}
           disabled={busy || !hasPr1 || hasPr2}
           onClick={() => {
-            onRunDrain();
+            if (hasPr2) onOpenSurgeryTab();
+            else onRunDrain();
           }}
         >
           {pr2Merged
             ? 'PR #2 Merged (Shim Retired)'
             : hasPr2
-              ? 'PR #2 Opened (See Surgery Tab)'
-              : 'Simulate 14d Zero-v1 Drain → PR #2'}
+              ? 'PR #2 Opened (Merge in Surgery Tab)'
+              : pr2Locked
+                ? 'Locked · Needs PR #1 + 14d Drain'
+                : 'Simulate 14d Zero-v1 Drain → PR #2'}
         </button>
-        <div className="btn-secondary-row">
-          <button type="button" className="btn-secondary" onClick={onOpenSurgeryTab}>
-            Inspect PRs
-          </button>
-          <button type="button" className="btn-secondary" disabled={busy} onClick={onReset}>
-            Reset Demo
-          </button>
-        </div>
       </div>
 
       <div>
-        <div className="card-title" style={{ marginBottom: 6 }}>Live Proof Checklist</div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <div className="card-title">Live Proof Checklist</div>
+          <span className="mono tabular-nums" style={{ fontSize: 12, color: doneCount === 8 ? '#4edea3' : '#adc6ff' }}>
+            {doneCount} / 8 verified
+          </span>
+        </div>
+        <div className="bar-track" style={{ marginBottom: 8 }}>
+          <div className="bar-fill-green" style={{ width: `${(doneCount / 8) * 100}%` }} />
+        </div>
         <div className="checklist">
           {checklistRows.map((item) => (
             <div key={item.label} className={`check-item ${item.done ? 'done' : ''}`}>
-              <span className="check-dot">{item.done ? '✓' : ''}</span>
+              <span className="check-dot" aria-hidden="true">{item.done ? '✓' : '○'}</span>
               <span>{item.label}</span>
             </div>
           ))}

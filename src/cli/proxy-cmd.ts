@@ -19,6 +19,7 @@ export interface ProxyCliArgs {
   host: string;
   shadow: boolean;
   allowLoopback: boolean;
+  allowUnauthenticatedAdmin?: boolean;
   statePath?: string;
   seedPath?: string;
   adminToken?: string;
@@ -31,6 +32,7 @@ export function parseProxyCliArgs(argv: string[]): { ok: true; args: ProxyCliArg
   let host = '127.0.0.1';
   let shadow = false;
   let allowLoopback = false;
+  let allowUnauthenticatedAdmin = false;
   let statePath: string | undefined;
   let seedPath: string | undefined;
   let adminToken: string | undefined;
@@ -55,6 +57,7 @@ export function parseProxyCliArgs(argv: string[]): { ok: true; args: ProxyCliArg
     } else if (flag === '--port') {
       const v = readVal(i);
       if (!v) return { ok: false, error: 'Missing value for --port' };
+      if (!/^\d+$/.test(v)) return { ok: false, error: `Invalid --port value: ${v}` };
       port = Number(v);
       i++;
     } else if (flag === '--host') {
@@ -79,6 +82,7 @@ export function parseProxyCliArgs(argv: string[]): { ok: true; args: ProxyCliArg
       i++;
     } else if (flag === '--shadow') shadow = true;
     else if (flag === '--allow-loopback') allowLoopback = true;
+    else if (flag === '--allow-unauthenticated-admin') allowUnauthenticatedAdmin = true;
     else return { ok: false, error: `Unknown or incomplete flag: ${flag}` };
   }
 
@@ -90,7 +94,18 @@ export function parseProxyCliArgs(argv: string[]): { ok: true; args: ProxyCliArg
   }
   return {
     ok: true,
-    args: { policyPath, upstreamUrl, port, host, shadow, allowLoopback, statePath, seedPath, adminToken },
+    args: {
+      policyPath,
+      upstreamUrl,
+      port,
+      host,
+      shadow,
+      allowLoopback,
+      allowUnauthenticatedAdmin,
+      statePath,
+      seedPath,
+      adminToken,
+    },
   };
 }
 
@@ -140,6 +155,20 @@ function loadSeedFile(
   return seededEndpoints;
 }
 
+function sanitizeUpstreamForDisplay(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.origin !== 'null' ? parsed.origin : `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return rawUrl.replace(/\/\/[^/@\s]+@/, '//[REDACTED]@');
+  }
+}
+
+function isLoopbackBindHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
 export async function createStandaloneProxyServer(
   args: ProxyCliArgs,
   options?: { logSink?: (line: string) => void }
@@ -151,11 +180,12 @@ export async function createStandaloneProxyServer(
 }> {
   const logger = createLogger('cli_proxy', options?.logSink);
   const policy = loadPolicy(args.policyPath);
+  const safeUpstream = sanitizeUpstreamForDisplay(args.upstreamUrl);
   const ssrf = checkUpstreamUrlAllowed(policy, args.upstreamUrl, {
     allowLoopbackFromAllowlist: args.allowLoopback,
   });
   if (!ssrf.allowed) {
-    throw new Error(`Refusing --upstream "${args.upstreamUrl}": ${ssrf.reason} (must be in ${args.policyPath} upstream_allowlist)`);
+    throw new Error(`Refusing --upstream "${safeUpstream}": ${ssrf.reason} (must be in ${args.policyPath} upstream_allowlist)`);
   }
 
   const endpointConfigs: Record<string, { stratifyBy?: string[]; maxMedianRatio?: number; epochYearRange?: [number, number] }> = {};
@@ -171,6 +201,11 @@ export async function createStandaloneProxyServer(
   const store = args.statePath ? new StatePersistenceStore(args.statePath) : null;
   const rawAdminToken = args.adminToken ?? process.env.AIRBAG_ADMIN_TOKEN;
   const adminToken = typeof rawAdminToken === 'string' && rawAdminToken.trim().length > 0 ? rawAdminToken.trim() : undefined;
+  if (!isLoopbackBindHost(args.host) && !adminToken && !args.allowUnauthenticatedAdmin) {
+    throw new Error(
+      `Refusing to bind --host ${args.host} without --admin-token (or explicit --allow-unauthenticated-admin)`
+    );
+  }
   const adminLimiter = new SlidingWindowRateLimiter({ maxRequests: 120, windowMs: 60_000 });
 
   // Hydrate persisted state BEFORE optional seed (only seed endpoints missing a persisted baseline).
@@ -274,6 +309,13 @@ export async function createStandaloneProxyServer(
   };
 
   const app = Fastify({ logger: false });
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('x-frame-options', 'DENY');
+    reply.header('referrer-policy', 'no-referrer');
+    reply.header('content-security-policy', "default-src 'none'; frame-ancestors 'none'");
+    return payload;
+  });
   app.addHook('onClose', async () => {
     persist();
   });
@@ -281,7 +323,7 @@ export async function createStandaloneProxyServer(
   app.get('/_airbag/health', async () => ({
     ok: true,
     mode: proxy.getMode(),
-    upstream: args.upstreamUrl,
+    upstream: safeUpstream,
     llmCallsInHotPath: 0,
   }));
 

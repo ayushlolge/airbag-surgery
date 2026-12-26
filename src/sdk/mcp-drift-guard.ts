@@ -43,10 +43,13 @@ function isEmptyJsonText(text: string): boolean {
   }
 }
 
-export function isEmptyToolResult(value: unknown): boolean {
+function isEmptyToolResultInner(value: unknown, seen: WeakSet<object>, depth: number): boolean {
   if (value === null || value === undefined || value === '') return true;
   if (Array.isArray(value)) return value.length === 0;
   if (typeof value !== 'object') return false;
+  if (value instanceof Date || value instanceof RegExp) return false;
+  if (depth > 8 || seen.has(value)) return false;
+  seen.add(value);
 
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj);
@@ -65,14 +68,12 @@ export function isEmptyToolResult(value: unknown): boolean {
     if (allEmptyBlocks) return true;
   }
 
-  // Handle common envelope shapes like `{ items: [] }`, `{ results: [] }`, `{ data: {} }`
-  return keys.every((k) => {
-    const v = obj[k];
-    if (v === null || v === undefined || v === '') return true;
-    if (Array.isArray(v)) return v.length === 0;
-    if (typeof v === 'object') return Object.keys(v as Record<string, unknown>).length === 0;
-    return false;
-  });
+  // Handle nested envelope shapes like `{ data: { items: [] } }`, `{ results: { rows: [] } }`
+  return keys.every((k) => isEmptyToolResultInner(obj[k], seen, depth + 1));
+}
+
+export function isEmptyToolResult(value: unknown): boolean {
+  return isEmptyToolResultInner(value, new WeakSet<object>(), 0);
 }
 
 export function buildMcpDriftErrorResult(alert: ToolDriftAlert): McpCallToolResult {

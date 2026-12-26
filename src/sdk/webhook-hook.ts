@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { DriftDetector } from '../drift/detector.js';
 import { PiiTokenizer } from '../policy/tokenizer.js';
 import type { AirbagPolicy } from '../policy/types.js';
-import { applyResponseOps, type CompiledShimRule } from '../shim/dsl.js';
+import { applyResponseOps, parseJsonLosslessCheck, type CompiledShimRule } from '../shim/dsl.js';
 import { synthesizeShim, type SynthesisResult } from '../shim/synthesizer.js';
 
 export interface PostHmacWebhookGuardOptions {
@@ -11,6 +11,8 @@ export interface PostHmacWebhookGuardOptions {
   detector: DriftDetector;
   tokenizer?: PiiTokenizer;
   mode?: 'enforce' | 'shadow';
+  maxSkewMs?: number;
+  maxSeenSignatures?: number;
 }
 
 export type WebhookGuardResult =
@@ -27,7 +29,8 @@ export function verifyHmacSha256Signature(
   providedHeader: string | undefined
 ): boolean {
   if (!providedHeader || !secret) return false;
-  const providedHex = providedHeader.replace(/^sha256=/i, '').trim();
+  if (!providedHeader.startsWith('sha256=')) return false;
+  const providedHex = providedHeader.slice('sha256='.length);
   if (!/^[0-9a-f]{64}$/i.test(providedHex)) return false;
   const expectedHex = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
   return timingSafeEqual(Buffer.from(providedHex, 'hex'), Buffer.from(expectedHex, 'hex'));
@@ -39,6 +42,9 @@ export class PostHmacWebhookGuard {
   private readonly detector: DriftDetector;
   private readonly tokenizer: PiiTokenizer;
   private readonly mode: 'enforce' | 'shadow';
+  private readonly maxSkewMs: number;
+  private readonly maxSeenSignatures: number;
+  private readonly seenSignatures = new Map<string, number>();
   private activeRule: CompiledShimRule | null = null;
   private ruleVersion = 0;
 
@@ -48,12 +54,16 @@ export class PostHmacWebhookGuard {
     this.detector = options.detector;
     this.tokenizer = options.tokenizer ?? new PiiTokenizer('webhook-guard');
     this.mode = options.mode ?? 'enforce';
+    this.maxSkewMs = Math.max(1000, options.maxSkewMs ?? 5 * 60 * 1000);
+    this.maxSeenSignatures = Math.max(16, options.maxSeenSignatures ?? 10_000);
   }
 
   handle(input: {
     rawBody: string;
     signingSecret: string;
     signatureHeader: string | undefined;
+    timestampMs?: number;
+    nowMs?: number;
   }): WebhookGuardResult {
     // Step 1: Verify raw upstream HMAC BEFORE parsing or transforming JSON.
     if (!verifyHmacSha256Signature(input.rawBody, input.signingSecret, input.signatureHeader)) {
@@ -65,9 +75,41 @@ export class PostHmacWebhookGuard {
       };
     }
 
+    const nowMs = input.nowMs ?? Date.now();
+    if (input.timestampMs !== undefined) {
+      if (!Number.isFinite(input.timestampMs) || Math.abs(nowMs - input.timestampMs) > this.maxSkewMs) {
+        return {
+          ok: false,
+          status: 'blocked',
+          reason: 'Webhook timestamp outside allowed replay skew window',
+          body: input.rawBody,
+        };
+      }
+    }
+
+    const sigKey = input.signatureHeader!.toLowerCase();
+    const prevSeen = this.seenSignatures.get(sigKey);
+    if (prevSeen !== undefined && nowMs - prevSeen <= this.maxSkewMs) {
+      return {
+        ok: false,
+        status: 'blocked',
+        reason: 'Duplicate webhook delivery rejected (replay guard)',
+        body: input.rawBody,
+      };
+    }
+    if (this.seenSignatures.size >= this.maxSeenSignatures) {
+      const oldest = this.seenSignatures.keys().next().value;
+      if (oldest !== undefined) this.seenSignatures.delete(oldest);
+    }
+    this.seenSignatures.set(sigKey, nowMs);
+
     let parsed: unknown;
     try {
-      parsed = JSON.parse(input.rawBody);
+      const lossless = parseJsonLosslessCheck(input.rawBody);
+      if (lossless.hasDuplicateKeys) {
+        return { ok: false, status: 'blocked', reason: 'Duplicate JSON keys rejected in webhook payload', body: input.rawBody };
+      }
+      parsed = lossless.parsed;
     } catch {
       return { ok: false, status: 'blocked', reason: 'Malformed webhook JSON payload', body: input.rawBody };
     }
